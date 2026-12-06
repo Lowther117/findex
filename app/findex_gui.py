@@ -182,7 +182,9 @@ def save_settings(data):
 # The Windows built-in OCR engine is reached through these maintained,
 # wheel-only packages (the old all-in-one winsdk package stopped shipping
 # wheels for new Python versions and tries to compile itself instead).
-# Lower bounds for everything the app pip-installs.
+# Lower bounds for everything the app pip-installs, and the same ceilings
+# as the build scripts, so a new major version (PyMuPDF 2, which drags in
+# onnxruntime) is never pulled in unasked.
 #
 # These are not fussiness. Asked for a bare "extract-msg", pip walks backwards
 # through forty-odd releases looking for one whose unbounded requirements can
@@ -190,11 +192,11 @@ def save_settings(data):
 # against each - and on Python 3.14 gives up with "resolution-too-deep",
 # installing nothing. A floor on each package cuts that search dead.
 PIP_PINS = {
-    "pymupdf": "pymupdf>=1.26",
-    "mutagen": "mutagen>=1.47",
-    "extract-msg": "extract-msg>=0.54",
-    "watchdog": "watchdog>=6.0",
-    "psutil": "psutil>=6.0",
+    "pymupdf": "pymupdf>=1.26,<2",
+    "mutagen": "mutagen>=1.47,<2",
+    "extract-msg": "extract-msg>=0.54,<1",
+    "watchdog": "watchdog>=6.0,<8",
+    "psutil": "psutil>=6.0,<8",
     "pyobjc-framework-Vision": "pyobjc-framework-Vision>=10.0",
 }
 
@@ -202,8 +204,11 @@ PIP_PINS = {
 # extract-msg needs red-black-tree-mod, published as a source tarball only.
 # --only-binary :all: refuses it and the resolve fails as impossible, so
 # sdists are allowed for that one package - pure Python, nothing compiles.
+# Its own floor is not enough on Python 3.14, so - as in the build scripts -
+# the packages it drags in get floors too.
 PIP_EXTRA_FLAGS = {
-    "extract-msg": ["--no-binary", "red-black-tree-mod"],
+    "extract-msg": ["--no-binary", "red-black-tree-mod", "oletools>=0.60.2", "pcodedmp>=1.2.6",
+                    "beautifulsoup4>=4.13", "pyparsing>=3,<4"],
 }
 
 
@@ -1619,8 +1624,8 @@ class FindexApp(findex_tabs.ToolTabs):
                               "  size:>10mb  ·  !leave-out")
         hint.pack(side="left", padx=(0, 20))
         self.tip(hint, "The search understands Everything-style filters, "
-                       "combined freely - e.g.  C: content:dan ext:pdf "
-                       "!draft  finds PDFs on C: containing 'dan' whose name "
+                       "combined freely - e.g.  C: content:tax ext:pdf "
+                       "!draft  finds PDFs on C: containing 'tax' whose name "
                        "doesn't contain 'draft'. Help > Search syntax has "
                        "the full list.")
 
@@ -3095,7 +3100,7 @@ class FindexApp(findex_tabs.ToolTabs):
             "  size:>10mb        also size:<1kb, size:1mb..100mb\n"
             "  !draft            leave out names containing draft\n"
             "  !ext:tmp  !C:\\Windows   ...works on filters too\n\n"
-            "Example:  C: content:dan ext:pdf !draft\n"
+            "Example:  C: content:tax ext:pdf !draft\n"
             "Clearing out:  D:\\Photos before:2020  then Ctrl+A, Delete\n\n"
             "content: accepts full FTS5 syntax when quoted at the box level:\n"
             "  content:budg*   prefix    |   content:\"risk policy\"  phrase\n\n"

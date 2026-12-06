@@ -11,7 +11,7 @@ lot — so name search covers the whole drive, like Everything does. On top of
 that, text is extracted from document types (PDF, Word, Excel, PowerPoint,
 plain text and code - and, with OCR on, scans and photos of text) for
 full-content search, and one Everything-style search box drives it all:
-`C: content:dan ext:pdf !draft`.
+`C: content:tax ext:pdf !draft`.
 
 Fully portable: the folder is the app. Move it, rename it, copy it to the other
 PC or run it off a USB stick — nothing outside the folder is read or written,
@@ -177,7 +177,7 @@ or Light, Ctrl+D cycles them, and the choice is remembered in `findex_gui.json`.
     finished, so the list does not jump about while you type
   - `!anything` leaves results out: `!draft`, `!ext:tmp`, `!C:\Windows`,
     `!before:2020`
-  - e.g. `C: content:dan ext:pdf !draft`, or `D:\Photos before:2020` to
+  - e.g. `C: content:tax ext:pdf !draft`, or `D:\Photos before:2020` to
     line up everything old enough to clear out
 - **Weighted results**: name matches come back exact-name first, then names
   starting with the term, then newest; content matches are relevance-ranked
@@ -327,7 +327,7 @@ findex roots --add F:\ --forget E:\Documents
 findex roots --restamp                 a drive was reformatted/replaced on
                                        purpose: follow the new one
 findex watch D:\                       live updates until stopped (Ctrl+C)
-findex find "C: content:dan ext:pdf"   Everything-style search
+findex find "C: content:tax ext:pdf"   Everything-style search
 findex find "budget !draft folder:"
 findex find "D:\Photos before:2020"     dates: before: after: since: modified: older: newer:
 findex find "older:3y size:>100mb ext:mp4"
