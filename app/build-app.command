@@ -176,7 +176,7 @@ pipget "pymupdf>=1.26,<2"              "PDF text"
 pipget "mutagen>=1.47,<2"              "media tags"
 # Floors on oletools / pcodedmp / beautifulsoup4 stop pip backtracking through
 # every release of them and giving up with "resolution-too-deep".
-pipget "extract-msg>=0.54,<1"          "Outlook messages" --no-binary red-black-tree-mod "oletools>=0.60.2" "pcodedmp>=1.2.6" "beautifulsoup4>=4.13" "pyparsing>=3,<4"
+pipget "extract-msg>=0.54,<1"          "Outlook messages" --no-binary red-black-tree-mod "oletools>=0.60.2" "pcodedmp>=1.2.6" "beautifulsoup4>=4.13,<5" "pyparsing>=3,<4"
 pipget "watchdog>=6.0,<8"              "live updates"
 # watchdog publishes wheels a little behind new Pythons (none for 3.14 at
 # the time of writing). Its source tarball builds a small C extension, which
@@ -189,7 +189,7 @@ if ! "$PY" -c "import watchdog" >/dev/null 2>&1; then
     fi
 fi
 pipget "psutil>=6.0,<8"                "resource monitor"
-pipget "pyobjc-framework-Vision>=10.0" "built-in OCR"
+pipget "pyobjc-framework-Vision>=10.0,<14" "built-in OCR"
 if [ -n "$MISSING" ]; then
     printf '\n   NOTE: these could not be installed and will be absent from\n'
     printf '   the build:%s\n   The reason is above. The build continues.\n' "$MISSING"

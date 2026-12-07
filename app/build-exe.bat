@@ -108,7 +108,7 @@ rem through every oletools / pcodedmp / beautifulsoup4 release. Floors on
 rem those three stop the backtracking. If pip still gives up, fall back to
 rem installing the known-good set with --no-deps (same packages pip was
 rem about to pick, just without asking it to prove they fit together).
-"%PY%" -m pip install --only-binary :all: --no-binary red-black-tree-mod "extract-msg>=0.54,<1" "oletools>=0.60.2" "pcodedmp>=1.2.6" "beautifulsoup4>=4.13" "pyparsing>=3,<4" >> "%LOG%" 2>&1
+"%PY%" -m pip install --only-binary :all: --no-binary red-black-tree-mod "extract-msg>=0.54,<1" "oletools>=0.60.2" "pcodedmp>=1.2.6" "beautifulsoup4>=4.13,<5" "pyparsing>=3,<4" >> "%LOG%" 2>&1
 if not errorlevel 1 goto :msgok
 echo    (pip could not resolve extract-msg - installing a pinned set instead)
 "%PY%" -m pip install --only-binary :all: --no-binary red-black-tree-mod --no-deps "extract-msg>=0.54,<1" "olefile==0.47" "tzlocal>=5,<6" "tzdata" "compressed-rtf>=1.0.6,<2" "ebcdic>=1.1.1,<3" "beautifulsoup4>=4.13,<5" "soupsieve>=1.6.1" "RTFDE>=0.1.1,<0.2" "lark>=1.3,<1.4" "oletools>=0.60.2" "pcodedmp>=1.2.6" "pyparsing>=3,<4" "easygui" "colorclass" "msoffcrypto-tool" "red-black-tree-mod>=1.20,<=1.23" "typing-extensions>=4" >> "%LOG%" 2>&1

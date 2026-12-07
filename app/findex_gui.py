@@ -197,7 +197,10 @@ PIP_PINS = {
     "extract-msg": "extract-msg>=0.54,<1",
     "watchdog": "watchdog>=6.0,<8",
     "psutil": "psutil>=6.0,<8",
-    "pyobjc-framework-Vision": "pyobjc-framework-Vision>=10.0",
+    "pyobjc-framework-Vision": "pyobjc-framework-Vision>=10.0,<14",
+    # The winrt-Windows.* projection packages need a matching runtime, so
+    # capping the runtime pins the whole set - same as build-exe.bat.
+    "winrt-runtime": "winrt-runtime>=3.1,<5",
 }
 
 
@@ -208,7 +211,7 @@ PIP_PINS = {
 # the packages it drags in get floors too.
 PIP_EXTRA_FLAGS = {
     "extract-msg": ["--no-binary", "red-black-tree-mod", "oletools>=0.60.2", "pcodedmp>=1.2.6",
-                    "beautifulsoup4>=4.13", "pyparsing>=3,<4"],
+                    "beautifulsoup4>=4.13,<5", "pyparsing>=3,<4"],
 }
 
 
