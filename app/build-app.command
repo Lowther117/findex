@@ -164,15 +164,19 @@ pipget() {   # pipget <pip requirement> <friendly name> [extra pip flags...]
     printf '   %s...\n' "$name"
     "$PY" -m pip install --only-binary :all: "$@" "$req" || MISSING="$MISSING $name"
 }
-# PyMuPDF 2.0 drags in onnxruntime, pymupdf-layout, pymupdf4llm and networkx
-# (a layout/AI add-on findex never uses) - hundreds of MB in the app, and on
-# Windows it crashes PyInstaller's dependency scan outright. Stay on 1.26 and
-# clear any 2.0 left behind by an earlier build.
+# PyMuPDF 2 asks pip for onnxruntime, pymupdf-layout, pymupdf4llm, numpy and
+# networkx (a layout/AI add-on findex never uses) - hundreds of MB in the
+# app, and on Windows that lot crashed PyInstaller's dependency scan outright.
+# The PDF reader itself needs none of them, so it is installed on its own
+# (--no-deps), anything an earlier build left behind is cleared first, and the
+# layout models that ship inside the pymupdf folder (50 MB) are removed so
+# --collect-all pymupdf cannot pick them up.
 "$PY" -m pip uninstall -y pymupdf pymupdf-layout pymupdf4llm onnxruntime networkx >/dev/null 2>&1 || true
 # Every package gets a floor (oldest tested) and a ceiling at the next major
 # version, so a new major is opted into after a test build rather than found
 # by a routine rebuild - PyMuPDF 2.0 broke two builds that way (Nov 2026).
-pipget "pymupdf>=1.26,<2"              "PDF text"
+pipget "pymupdf>=1.26,<3"              "PDF text" --no-deps
+"$PY" -c "import importlib.util as u, os, shutil; s = u.find_spec('pymupdf'); s and shutil.rmtree(os.path.join(os.path.dirname(s.origin), 'layout'), ignore_errors=True)"
 pipget "mutagen>=1.47,<2"              "media tags"
 # Floors on oletools / pcodedmp / beautifulsoup4 stop pip backtracking through
 # every release of them and giving up with "resolution-too-deep".

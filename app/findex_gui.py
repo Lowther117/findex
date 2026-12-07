@@ -183,8 +183,9 @@ def save_settings(data):
 # wheel-only packages (the old all-in-one winsdk package stopped shipping
 # wheels for new Python versions and tries to compile itself instead).
 # Lower bounds for everything the app pip-installs, and the same ceilings
-# as the build scripts, so a new major version (PyMuPDF 2, which drags in
-# onnxruntime) is never pulled in unasked.
+# as the build scripts, so a new major version is never pulled in unasked.
+# (PyMuPDF 2 asks for onnxruntime and a layout add-on findex never uses, so
+# it is installed on its own - see PIP_EXTRA_FLAGS.)
 #
 # These are not fussiness. Asked for a bare "extract-msg", pip walks backwards
 # through forty-odd releases looking for one whose unbounded requirements can
@@ -192,7 +193,7 @@ def save_settings(data):
 # against each - and on Python 3.14 gives up with "resolution-too-deep",
 # installing nothing. A floor on each package cuts that search dead.
 PIP_PINS = {
-    "pymupdf": "pymupdf>=1.26,<2",
+    "pymupdf": "pymupdf>=1.26,<3",
     "mutagen": "mutagen>=1.47,<2",
     "extract-msg": "extract-msg>=0.54,<1",
     "watchdog": "watchdog>=6.0,<8",
@@ -210,6 +211,9 @@ PIP_PINS = {
 # Its own floor is not enough on Python 3.14, so - as in the build scripts -
 # the packages it drags in get floors too.
 PIP_EXTRA_FLAGS = {
+    # PyMuPDF 2 lists onnxruntime, numpy and a layout add-on as requirements;
+    # reading PDF text needs none of them.
+    "pymupdf": ["--no-deps"],
     "extract-msg": ["--no-binary", "red-black-tree-mod", "oletools>=0.60.2", "pcodedmp>=1.2.6",
                     "beautifulsoup4>=4.13,<5", "pyparsing>=3,<4"],
 }

@@ -86,18 +86,23 @@ rem (vendor\ has these too, but a frozen build does not look there.)
 rem ---------------------------------------------------------------------
 echo.
 echo == Components to bake in
-rem PyMuPDF 2.0 pulls in onnxruntime, pymupdf-layout, pymupdf4llm and
-rem networkx (a layout/AI add-on findex never uses). PyInstaller imports
+rem PyMuPDF 2 asks pip for onnxruntime, pymupdf-layout, pymupdf4llm, numpy
+rem and networkx (a layout/AI add-on findex never uses). PyInstaller imports
 rem every collected package in one child process to find their DLLs, and
 rem with that lot loaded the child dies with an access violation
 rem ("Isolated subprocess crashed while importing package 'fitz'").
-rem So: stay on the 1.26 line, and clear any 2.0 install left in the venv
-rem by an earlier build so --collect-all pymupdf cannot pick it up.
+rem The PDF reader itself needs none of them. So: clear anything an earlier
+rem build left in the venv, install pymupdf on its own (--no-deps), and
+rem remove the layout models that ship inside the pymupdf folder (50 MB)
+rem so --collect-all pymupdf cannot pick them up.
 "%PY%" -m pip uninstall -y pymupdf pymupdf-layout pymupdf4llm onnxruntime networkx >> "%LOG%" 2>&1
 rem Every package gets a floor (oldest tested) and a ceiling at the next major
 rem version, so a new major is opted into after a test build rather than found
 rem by a routine rebuild - PyMuPDF 2.0 broke two builds that way (Nov 2026).
-call :pipget "pymupdf>=1.26,<2" "PDF text"
+echo    PDF text...
+"%PY%" -m pip install --only-binary :all: --no-deps "pymupdf>=1.26,<3" >> "%LOG%" 2>&1
+if errorlevel 1 set "MISSING=%MISSING% PDF text"
+"%PY%" -c "import importlib.util as u, os, shutil; s = u.find_spec('pymupdf'); s and shutil.rmtree(os.path.join(os.path.dirname(s.origin), 'layout'), ignore_errors=True)" >> "%LOG%" 2>&1
 call :pipget "mutagen>=1.47,<2" "media tags"
 call :pipget "watchdog>=6.0,<8" "live updates"
 call :pipget "psutil>=6.0,<8" "resource monitor"
