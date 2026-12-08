@@ -184,11 +184,23 @@ or Light, Ctrl+D cycles them, and the choice is remembered in `findex_gui.json`.
   (bm25). Browsing with no terms is newest-first.
 - **Any size, instantly.** The list never draws more than a few hundred
   rows: it holds a window around the part you are looking at and slides it
-  as you scroll, while the scrollbar describes the whole list. So the
-  whole index - 300,000 files - appears at once instead of streaming in,
-  uses a fraction of the memory it used to, and sorting or selecting
-  everything (Ctrl/Cmd+A) covers every row, drawn or not. Home / End jump
-  to the ends.
+  as you scroll, while the scrollbar describes the whole list. Sorting or
+  selecting everything (Ctrl/Cmd+A) covers every row, drawn or not. Home /
+  End jump to the ends.
+- **Built for a million files and more.** A search shows its first
+  screenful as soon as it exists and fills in the rest behind it, so an
+  empty box, a one-letter search or a broad filter - which all match most
+  of the index - answer as quickly as a narrow one; the status bar counts
+  up ("so far...") until the list is complete. Each keystroke searches at
+  once and stops the search it overtakes, rather than waiting for you to
+  pause. Measured on an index of 1.25 million files and folders: results
+  on screen about 30 ms after the last key (under 200 ms for a single letter
+  that matches 700,000 names), 50 ms to bring the whole list back after
+  clearing the box. The snippet of a `content:` match is worked out when
+  you select the row (and for the whole list when you export it), not for
+  every match up front. An index built by an older findex is prepared for
+  this the first time the app opens it - a few seconds per million files,
+  behind the window, noted in the log.
 - Right-click > **Export this list...** (also File > Export this list...)
   saves exactly what is on screen - the current search, type filter and
   sort order - to a file. Pick the type in the save dialog: `.csv` has
@@ -565,8 +577,14 @@ Explorer, which has its own opinions about long paths.)
 ## Known limits
 
 - The filename index needs three or more consecutive literal characters in a
-  search to be instant; one- or two-character searches fall back to a scan
-  (still fast, just not free).
+  search to narrow anything. A one- or two-character search that matches a
+  lot still answers at once (its first screenful is read off the date
+  index); one that matches next to nothing has to look at every name -
+  about a fifth of a second per million files. The same goes for a folder
+  scope on its own (`D:\Photos\2019`) with little in it.
+- A `content:` search for a single letter ranks every document containing a
+  word that starts with it: around half a second per 100,000 documents
+  with text. Typing the next letter stops it.
 - Directory walking, not MFT/USN enumeration — slower to index than Everything,
   but needs no admin rights.
 - Stop (and closing the window) ends the whole worker tree immediately;

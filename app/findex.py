@@ -1182,7 +1182,21 @@ def open_db_ro(path):
     return conn
 
 
-def open_db(path, timeout=60):
+# What lets a search show its first screenful at once however much it matches
+# (see query_stream): newest-first without sorting, and a starts-with lookup
+# in any case. On an index from an older findex, building them is a one-off
+# second or two per million files.
+SEARCH_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_files_mtime ON files(mtime);"
+    "CREATE INDEX IF NOT EXISTS idx_files_nocase "
+    "ON files(name COLLATE NOCASE);")
+
+
+def open_db(path, timeout=60, search_indexes=True):
+    """Open the index for writing, bringing one from an older findex up to
+    date. search_indexes=False leaves SEARCH_INDEXES unbuilt - for the
+    desktop app's start-up, which builds them behind the window when the
+    index is a big one instead of in front of it."""
     conn = sqlite3.connect(path, timeout=timeout)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -1206,6 +1220,8 @@ def open_db(path, timeout=60):
     conn.executescript(
         "CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);"
         "CREATE INDEX IF NOT EXISTS idx_files_fhash ON files(fhash);")
+    if search_indexes:
+        conn.executescript(SEARCH_INDEXES)
     conn.commit()
     try:
         conn.executescript(NAMES_SCHEMA)
@@ -2453,15 +2469,88 @@ def _safe_content(terms):
     return " ".join('"{}"*'.format(w) for w in words)
 
 
-def query_rows(conn, text, limit=0, exts=None, kind=None, live=False,
-               snippet_len=18):
-    """One Everything-style query over the whole index.
+# --- streamed search ---------------------------------------------------------
+#
+# With a million rows in the index, what makes a search feel slow is not
+# finding the matches - it is handing ALL of them over before showing any.
+# An empty box, a one-letter search or a broad filter matches most of the
+# index, and sorting and fetching a million rows takes seconds. So a search
+# is handed over in pieces: the first screenful as soon as it exists, the
+# rest behind it, and the caller can stop it the moment it is superseded.
+#
+# The order is the same as it always was (see query_rows). Getting the first
+# rows of that order quickly needs one of two routes, and which is quicker
+# depends on how much the query matches:
+#   few matches   let SQLite find them (trigram index, type/size indexes)
+#                 and sort them - milliseconds;
+#   very many     walk the date index newest-first and keep what matches -
+#                 the first screenful turns up at once, with no sort at all.
+# Nothing says in advance which it is, so the first route gets a few
+# hundredths of a second; if it has not answered by then the query is a
+# broad one and the second route takes over.
 
-    Returns [(path, size, mtime, snippet, is_dir)]. snippet is '' unless the
-    query has content: terms. Results are weighted: content matches come back
-    best-first (bm25), name matches exact-name first, then names starting
-    with the term, then newest; a browse (no terms) is newest-first.
-    """
+PAGE = 400              # rows in the first piece: a screenful and some
+STREAM_CHUNK = 20000    # rows in each later piece
+FIRST_BUDGET = 0.03     # seconds a route gets to produce the first piece
+_PREFIX_SMALL = 20000   # a starts-with group this small is simply sorted
+_PREFIX_BIG = 100000    # ...and one this big never is
+
+_COLS = "f.path, f.size, f.mtime, '', f.is_dir, f.id"
+
+
+def _index_names(conn):
+    """The indexes this database has. An index built by an older findex has
+    none of the newer ones until something opens it for writing."""
+    try:
+        return {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+    except sqlite3.Error:
+        return set()
+
+
+def _first_rows(conn, sql, params, budget=None, n=PAGE):
+    """Run a statement and fetch its first n rows: (cursor, rows). With a
+    budget (seconds), give up and return None if they take longer."""
+    cur = conn.cursor()
+    if not budget:
+        cur.execute(sql, params)
+        return cur, cur.fetchmany(n)
+    deadline = time.perf_counter() + budget
+    spent = []
+
+    def over():
+        if time.perf_counter() > deadline:
+            spent.append(1)
+            return 1
+        return 0
+
+    conn.set_progress_handler(over, 2000)
+    try:
+        cur.execute(sql, params)
+        return cur, cur.fetchmany(n)
+    except sqlite3.OperationalError:
+        if spent:
+            return None
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
+
+
+def _name_bounds(prefix):
+    """(lo, hi) such that every name starting with `prefix`, in any case,
+    sorts in [lo, hi) under NOCASE - what lets the name index find a
+    starts-with group. None when there is no usable upper end."""
+    if not prefix:
+        return None
+    last = ord(prefix[-1]) + 1
+    if last > 0x10FFFF or 0xD800 <= last <= 0xDFFF:
+        return None
+    return prefix, prefix[:-1] + chr(last)
+
+
+def _query_parts(conn, text, exts, kind, live):
+    """A query as typed -> (q, conds, params): the parsed query and the
+    WHERE terms on `files f` for everything in it but content: terms."""
     q = parse_query(text)
     if exts:
         q["exts"] += ["." + e.lstrip(".").lower() for e in exts]
@@ -2501,76 +2590,302 @@ def query_rows(conn, text, limit=0, exts=None, kind=None, live=False,
     _range_conds("f.mtime", q["when"], conds, params)
     _range_conds("f.size", q["sizes"], conds, params)
 
-    not_params = []
     if q["content_not"]:
         conds.append("f.id NOT IN (SELECT rowid FROM docs WHERE docs MATCH ?)")
-        not_params = [" ".join(q["content_not"])]
+        match = " ".join(q["content_not"])
         try:    # !content:don't - broken FTS syntax gets the same fallback
                 # as content: does, instead of a bare "Query error"
             conn.execute("SELECT rowid FROM docs WHERE docs MATCH ? LIMIT 1",
-                         not_params).fetchone()
+                         [match]).fetchone()
         except sqlite3.OperationalError:
-            not_params = [_safe_content(q["content_not"])
-                          or '"findex0nomatch0"']
+            match = _safe_content(q["content_not"]) or '"findex0nomatch0"'
+        params.append(match)
+    return q, conds, params
 
-    lim, lim_params = "", []
-    if int(limit) > 0:
-        lim = " LIMIT ?"
-        lim_params = [int(limit)]
+
+def query_stream(conn, text, limit=0, exts=None, kind=None, live=False,
+                 snippet_len=18, snippets=True, stop=None):
+    """One Everything-style query over the whole index, handed over in
+    pieces: yields lists of (path, size, mtime, snippet, is_dir, id), the
+    first as soon as there is a screenful, in the order query_rows
+    documents. Stop reading whenever the rest is not wanted.
+
+    snippets=False leaves the snippet of a content: match empty - working
+    one out for every match is most of the cost of a broad content search;
+    snippets_for() gets the one for a row when it is wanted.
+    stop: a callable; once it returns true no further route is tried (pair
+    it with conn.interrupt() from another thread to cancel a search)."""
+    limit = int(limit)
+    stopped = stop or (lambda: False)
+    sent = [0]
+
+    def pieces(got, skip=None):
+        """Everything a (cursor, first rows) pair has, up to the limit -
+        less the rows whose ids are in `skip`, which have been handed
+        over already."""
+        cur, rows = got
+        while rows:
+            if skip:
+                seen = [r[5] for r in rows if r[5] in skip]
+                if seen:
+                    rows = [r for r in rows if r[5] not in skip]
+                    skip.difference_update(seen)
+                    if not rows:
+                        rows = cur.fetchmany(STREAM_CHUNK)
+                        continue
+            if limit > 0 and sent[0] + len(rows) >= limit:
+                rows = rows[:limit - sent[0]]
+                sent[0] = limit
+                if rows:
+                    yield rows
+                return
+            sent[0] += len(rows)
+            yield rows
+            rows = cur.fetchmany(STREAM_CHUNK)
+
+    def full():
+        return limit > 0 and sent[0] >= limit
+
+    q, conds, params = _query_parts(conn, text, exts, kind, live)
 
     if q["content"]:
-        # content search: join through the FTS table for snippets and rank
-        sql = ("SELECT f.path, f.size, f.mtime, "
-               "snippet(docs, 0, '>>', '<<', ' ... ', {}), f.is_dir "
-               "FROM docs JOIN files f ON f.id = docs.rowid "
-               "WHERE ".format(int(snippet_len))
+        # content search: through the FTS table, best match first
+        snip = ("snippet(docs, 0, '>>', '<<', ' ... ', {})".format(
+            int(snippet_len)) if snippets else "''")
+        sql = ("SELECT f.path, f.size, f.mtime, " + snip + ", f.is_dir, f.id "
+               "FROM docs JOIN files f ON f.id = docs.rowid WHERE "
                + " AND ".join(["docs MATCH ?"] + conds)
-               + " ORDER BY bm25(docs)" + lim)
+               + " ORDER BY bm25(docs)")
+        if limit > 0:
+            sql += " LIMIT {}".format(limit)
         try:
-            return conn.execute(
-                sql, [" ".join(q["content"])] + params + not_params
-                + lim_params).fetchall()
+            got = _first_rows(conn, sql, [" ".join(q["content"])] + params)
         except sqlite3.OperationalError:
+            # broken FTS syntax, mid-typing: the real words, each as a prefix
             safe = _safe_content(q["content"])
-            if not safe:
+            if not safe or stopped():
                 raise
-            safe_not = ([_safe_content(q["content_not"])]
-                        if q["content_not"] else [])
-            if q["content_not"] and not safe_not[0]:
-                safe_not = ['"findex0nomatch0"']   # valid, matches nothing
-            return conn.execute(
-                sql, [safe] + params + safe_not + lim_params).fetchall()
+            got = _first_rows(conn, sql, [safe] + params)
+        for piece in pieces(got):
+            yield piece
+        return
 
     # name / filter search - weighted: exact name, then starts-with, then
     # newest first. A browse with no terms at all is just newest first.
-    order, order_params = " ORDER BY f.mtime DESC", []
-    if q["name"]:
-        first = q["name"][0].strip("*?").lower()
-        if first:
-            order = (" ORDER BY (lower(f.name) = ? OR lower(f.name) LIKE ? "
-                     "ESCAPE '!') DESC, (f.name LIKE ? ESCAPE '!') DESC, "
-                     "f.mtime DESC")
-            order_params = [first, like_escape(first) + ".%",
-                            like_escape(first) + "%"]
+    first = q["name"][0].strip("*?").lower() if q["name"] else ""
+    order, order_params = " ORDER BY +f.mtime DESC", []
+    exact = "(lower(f.name) = ? OR lower(f.name) LIKE ? ESCAPE '!')"
+    starts = "(f.name LIKE ? ESCAPE '!')"
+    exact_params = [first, like_escape(first) + ".%"]
+    starts_params = [like_escape(first) + "%"]
+    if first:
+        order = (" ORDER BY " + exact + " DESC, " + starts + " DESC, "
+                 "+f.mtime DESC")
+        order_params = exact_params + starts_params
+    lim = " LIMIT {}".format(limit) if limit > 0 else ""
 
-    tail_params = params + not_params + order_params + lim_params
-    if q["name"] and get_meta(conn, "names_ready") == "1" \
-            and _name_like(q["name"][0]).strip("%_"):
-        # The trigram index cannot take an ESCAPE clause, so it narrows with
-        # the unescaped pattern and the exact test in `conds` decides.
-        tri = ["names.name LIKE ?"] + conds
-        try:
-            return conn.execute(
-                "SELECT f.path, f.size, f.mtime, '', f.is_dir FROM names "
-                "JOIN files f ON f.id = names.rowid WHERE "
-                + " AND ".join(tri) + order + lim,
-                [_name_like(q["name"][0])] + tail_params).fetchall()
-        except sqlite3.OperationalError:
-            pass    # no trigram support - the plain scan below still works
-    sql = "SELECT f.path, f.size, f.mtime, '', f.is_dir FROM files f"
-    if conds:
-        sql += " WHERE " + " AND ".join(conds)
-    return conn.execute(sql + order + lim, tail_params).fetchall()
+    # The trigram index cannot take an ESCAPE clause, so it narrows with
+    # the unescaped pattern and the exact test in `conds` decides. It needs
+    # three letters in a row to narrow anything.
+    tri = (q["name"] and get_meta(conn, "names_ready") == "1"
+           and re.search(r"[^%_]{3}", _name_like(q["name"][0])))
+
+    def sorted_route(budget=None):
+        """Let SQLite pick its way to the matches, then sort them."""
+        args = params + order_params
+        if tri:
+            try:
+                return _first_rows(
+                    conn, "SELECT " + _COLS + " FROM names "
+                    "JOIN files f ON f.id = names.rowid WHERE "
+                    + " AND ".join(["names.name LIKE ?"] + conds) + order
+                    + lim, [_name_like(q["name"][0])] + args, budget)
+            except sqlite3.OperationalError:
+                if stopped():
+                    raise
+                # no trigram support - the plain scan below still works
+        sql = "SELECT " + _COLS + " FROM files f"
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        return _first_rows(conn, sql + order + lim, args, budget)
+
+    def newest_route(extra="", extra_params=(), budget=None, n=0):
+        """Walk the date index newest-first, keeping what matches: all of
+        it, or (n) only the first n rows."""
+        where = conds + ([extra] if extra else [])
+        sql = "SELECT " + _COLS + " FROM files f INDEXED BY idx_files_mtime"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY f.mtime DESC"
+        if n:
+            return _first_rows(conn, sql + " LIMIT {}".format(int(n)),
+                               params + list(extra_params), budget, n)
+        return _first_rows(conn, sql + lim, params + list(extra_params),
+                           budget)
+
+    have = _index_names(conn)
+    quick = "idx_files_mtime" in have and (
+        not first or "idx_files_nocase" in have)
+    if not quick:
+        # an index from an older findex, not yet opened for writing
+        for piece in pieces(sorted_route()):
+            yield piece
+        return
+
+    if not conds:
+        # the whole index, newest first: straight off the date index
+        for piece in pieces(newest_route()):
+            yield piece
+        return
+
+    got = sorted_route(budget=FIRST_BUDGET)
+    if got is not None:                 # a narrow query: all of it, sorted
+        for piece in pieces(got):
+            yield piece
+        return
+    if stopped():
+        return
+
+    # A broad one. Its first screenful, read off the indexes in the same
+    # order the sort will produce; then the sort itself, for the rest.
+    head = []
+    for rows in _head_rows(conn, first, conds, params, exact, exact_params,
+                           starts, starts_params, newest_route, stopped,
+                           limit if 0 < limit < PAGE else PAGE):
+        head += rows
+    if stopped():
+        return
+    if head:
+        sent[0] += len(head)
+        yield head
+        if full():
+            return
+    # ...which starts with the rows already handed over
+    for piece in pieces(sorted_route(), {r[5] for r in head}):
+        yield piece
+
+
+def _head_rows(conn, first, conds, params, exact, exact_params, starts,
+               starts_params, newest_route, stopped, want):
+    """The first `want` rows of a broad name/filter search, in order, read
+    off the indexes without sorting the lot: yields lists. Stops early -
+    with fewer rows, or none - as soon as the next part of the order
+    cannot be had quickly; the caller's full sort covers whatever is
+    missing."""
+    def take(got):
+        return got[1][:want] if got else None
+
+    if not first:                       # filters only: newest first
+        rows = take(newest_route(budget=FIRST_BUDGET, n=want))
+        if rows:
+            yield rows
+        return
+
+    bounds = _name_bounds(first)
+    if not bounds:
+        return
+    # 1. the name itself (report, report.docx): two exact spots in the
+    #    name index
+    spot = ("SELECT " + _COLS + " FROM files f "
+            "INDEXED BY idx_files_nocase WHERE "
+            + " AND ".join(["{}", exact] + conds))
+    rows = take(_first_rows(
+        conn, "SELECT * FROM (" + spot.format(
+            "f.name = ? COLLATE NOCASE") + " UNION ALL " + spot.format(
+            "f.name >= ? COLLATE NOCASE AND f.name < ? COLLATE NOCASE")
+        + ") ORDER BY 3 DESC",
+        [first] + exact_params + params
+        + [first + ".", first + "/"] + exact_params + params, n=want))
+    if rows:
+        yield rows
+        want -= len(rows)
+        if want <= 0:
+            return
+
+    # 2. names that start with it, newest first. Few of them: read them
+    #    off the name index and sort. Many: the date index finds a
+    #    screenful of them sooner - unless something else in the query
+    #    thins them out, when a middling number is still worth sorting.
+    in_range = "f.name >= ? COLLATE NOCASE AND f.name < ? COLLATE NOCASE"
+    rest_of_starts = starts + " AND NOT " + exact
+    count = conn.execute(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM files f "
+        "INDEXED BY idx_files_nocase WHERE " + in_range + " LIMIT ?)",
+        list(bounds) + [_PREFIX_BIG]).fetchone()[0]
+    got = None
+    if count >= _PREFIX_SMALL:
+        got = newest_route(rest_of_starts, starts_params + exact_params,
+                           FIRST_BUDGET, want)
+    if got is None and count < _PREFIX_BIG and not stopped():
+        got = _first_rows(
+            conn, "SELECT " + _COLS + " FROM files f "
+            "INDEXED BY idx_files_nocase WHERE "
+            + " AND ".join([in_range, rest_of_starts] + conds)
+            + " ORDER BY +f.mtime DESC",
+            list(bounds) + starts_params + exact_params + params, n=want)
+    rows = take(got)
+    if rows is None or stopped():
+        return
+    if rows:
+        yield rows
+        want -= len(rows)
+        if want <= 0:
+            return
+
+    # 3. everything else that matches, newest first
+    rows = take(newest_route("NOT " + starts, starts_params, FIRST_BUDGET,
+                             want))
+    if rows:
+        yield rows
+
+
+def query_rows(conn, text, limit=0, exts=None, kind=None, live=False,
+               snippet_len=18):
+    """One Everything-style query over the whole index.
+
+    Returns [(path, size, mtime, snippet, is_dir)]. snippet is '' unless the
+    query has content: terms. Results are weighted: content matches come back
+    best-first (bm25), name matches exact-name first, then names starting
+    with the term, then newest; a browse (no terms) is newest-first.
+    """
+    return [r[:5] for piece in query_stream(conn, text, limit, exts=exts,
+                                            kind=kind, live=live,
+                                            snippet_len=snippet_len)
+            for r in piece]
+
+
+def snippets_for(conn, text, ids, live=False, snippet_len=18):
+    """{file id: snippet} for these rows of a content: search - what
+    query_stream(snippets=False) left out. {} when the query has no
+    content: terms."""
+    q = _query_parts(conn, text, None, None, live)[0]
+    out = {}
+    ids = list(ids)
+    if not q["content"] or not ids:
+        return out
+    sql = ("SELECT rowid, snippet(docs, 0, '>>', '<<', ' ... ', {}) "
+           "FROM docs WHERE docs MATCH ?".format(int(snippet_len)))
+    want = set(ids)
+
+    def fetch(match):
+        if len(ids) <= 20:          # the row being looked at: go to it
+            for fid in ids:
+                out.update(conn.execute(sql + " AND rowid = ?",
+                                        [match, fid]).fetchall())
+        else:                       # an export: one pass over the matches
+            out.update(r for r in conn.execute(sql, [match])
+                       if r[0] in want)
+
+    try:
+        fetch(" ".join(q["content"]))
+    except sqlite3.OperationalError:
+        # broken FTS syntax, mid-typing: the same fallback the search used
+        safe = _safe_content(q["content"])
+        if not safe:
+            raise
+        out.clear()
+        fetch(safe)
+    return out
 
 
 def dupe_rows(conn, limit=0, exts=None):

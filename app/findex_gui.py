@@ -64,7 +64,11 @@ FINDEX_PY = os.path.join(_SCRIPT_DIR, "findex.py")
 DEFAULT_DB = os.path.join(HERE, "findex.db")
 
 POLL_MS = 100            # queue drain interval
-LIVE_SEARCH_MS = 120     # debounce for search-as-you-type
+SEARCH_POLL_MS = 10      # ...while a search is out: its results show at once
+LIVE_SEARCH_MS = 15      # search-as-you-type: all but on the keystroke. A
+                         # search that is overtaken is stopped, not waited
+                         # for, so there is nothing to hold back for.
+BIG_LIST = 50000         # a list this long is thrown away off the Tk thread
 AUTO_CHECK_MS = 20000    # how often the auto re-index timer is checked
 RES_TICK_MS = 2000       # how often the CPU / memory readout refreshes
 MAX_LOG_LINES = 500
@@ -699,14 +703,17 @@ class Row:
     is drawn rather than stored twice. Reads like a dict (row["path"],
     row.get("is_dir")) so the code that consumes results did not change."""
 
-    __slots__ = ("path", "size", "mtime", "snippet", "is_dir")
+    __slots__ = ("path", "size", "mtime", "snippet", "is_dir", "fid")
 
-    def __init__(self, path, size=0, mtime=0.0, snippet="", is_dir=False):
+    def __init__(self, path, size=0, mtime=0.0, snippet="", is_dir=False,
+                 fid=None):
         self.path = path
         self.size = size
         self.mtime = mtime
         self.snippet = snippet or ""
         self.is_dir = bool(is_dir)
+        self.fid = fid      # its id in the index: what a content search's
+                            # snippet is fetched by, when the row is picked
 
     @property
     def name(self):
@@ -812,6 +819,15 @@ class VirtualList:
         self.sel = sel
         self.anchor = anchor
         self._place(top)
+
+    def grew(self):
+        """More rows were added to the end of the list being shown (a
+        search still handing over its results): the scrollbar now
+        describes the longer list, and nothing in view moves."""
+        if len(self.tree.get_children()) < self._width():
+            self._place(self.top_row())     # the widget had room for more
+        else:
+            self._update_bar()
 
     def _offset_for(self, top_row):
         """Where the window would start to put the view (top_row and the
@@ -1062,6 +1078,48 @@ class VirtualList:
         return len(self.rows)
 
 
+def _let_go(rows):
+    """Empty a big list a slice at a time. One call to clear() would hold
+    Python's lock for the whole of it, and the window with it - which is
+    the freeze this runs on a thread to avoid."""
+    while rows:
+        del rows[-20000:]
+
+
+class SearchJob:
+    """One search in flight. A search that has been overtaken - the next
+    letter typed - is stopped where it is rather than left to finish:
+    with a million rows indexed, a one-letter search is seconds of work
+    nobody is waiting for any more."""
+
+    def __init__(self, gen):
+        self.gen = gen
+        self.cancelled = False
+        self.conn = None
+        self.lock = threading.Lock()
+
+    def attach(self, conn):
+        """Give the job its connection. False if it was cancelled first."""
+        with self.lock:
+            if self.cancelled:
+                return False
+            self.conn = conn
+            return True
+
+    def detach(self):
+        with self.lock:
+            self.conn = None
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            if self.conn is not None:
+                try:
+                    self.conn.interrupt()   # safe from another thread
+                except sqlite3.Error:
+                    pass
+
+
 # ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
@@ -1074,6 +1132,10 @@ class FindexApp(findex_tabs.ToolTabs):
         self.msgs = queue.Queue()
         self.rows = []
         self.search_gen = 0
+        self.search_job = None           # the search in flight, if any
+        self.search_busy = False         # ...and whether it is still going
+        self.shown_query = ("", False)   # (text, live) the list is showing
+        self.listing_total = None
         self.search_after = None
         self.proc = None
         self.proc_kind = ""
@@ -1137,7 +1199,7 @@ class FindexApp(findex_tabs.ToolTabs):
         self._ensure_schema()            # older index gains the new columns
         self._load_roots()               # the folder list lives in the index
         self.res = ResourceMonitor()
-        self.root.after(POLL_MS, self._pump)
+        self.pump_after = self.root.after(POLL_MS, self._pump)
         self.root.after(AUTO_CHECK_MS, self._auto_tick)
         self.root.after(RES_TICK_MS, self._res_tick)
         self.refresh_stats()
@@ -1148,11 +1210,42 @@ class FindexApp(findex_tabs.ToolTabs):
 
     def _ensure_schema(self):
         """Open the index read-write once, so a database built by an older
-        findex gains the new columns before any search touches them."""
+        findex gains the new columns before any search touches them.
+
+        The indexes that make a broad search quick (findex.SEARCH_INDEXES)
+        are built here too when that is instant. On a big index from an
+        older findex it is not - seconds, more on a slow drive - so there
+        it happens behind the window; searches work the old way meanwhile
+        and the list is read again when it is done."""
+        db = self.var_db.get()
         try:
-            findex.open_db(self.var_db.get()).close()
+            conn = findex.open_db(db, search_indexes=False)
+            try:
+                have = findex._index_names(conn)
+                if {"idx_files_mtime", "idx_files_nocase"} <= have:
+                    return
+                big = conn.execute(
+                    "SELECT 1 FROM files LIMIT 1 OFFSET 50000").fetchone()
+                if not big:
+                    conn.executescript(findex.SEARCH_INDEXES)
+                    return
+            finally:
+                conn.close()
         except Exception:                                      # noqa: BLE001
-            pass
+            return
+
+        def work():
+            self.msgs.put(("log", "Preparing the index for faster searching "
+                                  "(one-off)..."))
+            try:
+                findex.open_db(db).close()
+            except Exception as exc:                           # noqa: BLE001
+                # busy (an index run has it): that run builds them itself
+                self.msgs.put(("log", "  not now: {}".format(exc)))
+                return
+            self.msgs.put(("log", "  done."))
+            self.msgs.put(("call", self.refresh_results, ()))
+        threading.Thread(target=work, daemon=True).start()
 
     def _load_roots(self):
         """Fill the folder list from the index. The list is stored in the
@@ -1162,7 +1255,8 @@ class FindexApp(findex_tabs.ToolTabs):
         it from then on."""
         roots = None
         try:    # read-write: a drive that changed letter is followed first
-            conn = findex.open_db(self.var_db.get(), timeout=2)
+            conn = findex.open_db(self.var_db.get(), timeout=2,
+                                  search_indexes=False)
             self._remap_with(conn)
             roots = findex.saved_roots(conn)
             conn.close()
@@ -1207,7 +1301,8 @@ class FindexApp(findex_tabs.ToolTabs):
         before an index run or live updates start, so a drive re-plugged
         under a new letter is not reported as 'not found'."""
         try:
-            conn = findex.open_db(self.var_db.get(), timeout=2)
+            conn = findex.open_db(self.var_db.get(), timeout=2,
+                                  search_indexes=False)
             moved = self._remap_with(conn)
             conn.close()
         except Exception:                                      # noqa: BLE001
@@ -1227,7 +1322,8 @@ class FindexApp(findex_tabs.ToolTabs):
         if roots is None:
             roots = self.current_roots()
         try:
-            conn = findex.open_db(self.var_db.get(), timeout=2)
+            conn = findex.open_db(self.var_db.get(), timeout=2,
+                                  search_indexes=False)
             findex.set_roots(conn, roots)
             conn.close()
         except Exception:                                      # noqa: BLE001
@@ -1987,6 +2083,11 @@ class FindexApp(findex_tabs.ToolTabs):
         text = self.var_query.get().strip()
         self.search_gen += 1
         gen = self.search_gen
+        if self.search_job is not None:
+            self.search_job.cancel()     # overtaken: stop it where it is
+        job = self.search_job = SearchJob(gen)
+        self.search_busy = True
+        self._pump_soon()
         db = self.var_db.get()
         try:
             limit = max(0, int(self.var_limit.get()))
@@ -1995,35 +2096,89 @@ class FindexApp(findex_tabs.ToolTabs):
         exts, kind = self._type_filter()
         self.var_status.set("Searching...")
         threading.Thread(target=self._search_worker,
-                         args=(gen, db, text, limit, exts, kind, live, keep),
+                         args=(job, db, text, limit, exts, kind, live, keep),
                          daemon=True).start()
 
-    def _search_worker(self, gen, db, text, limit, exts, kind, live=False,
+    def _search_worker(self, job, db, text, limit, exts, kind, live=False,
                        keep=False):
+        """Run one search and hand its results to the window in pieces:
+        the first screenful the moment it exists, the rest behind it. A
+        refresh of the list already on show (keep) is handed over whole,
+        so that the place and the selection can be kept."""
+        gen = job.gen
         conn = None
         try:
             try:
                 conn = findex.open_db_ro(db)
             except sqlite3.Error:
                 conn = findex.open_db(db)   # index file not created yet
+            if not job.attach(conn):
+                return
             total = None
             if not text:
                 # Empty box = browse the whole index, newest first. Typing
                 # narrows it down; the status bar shows the true total.
                 total = conn.execute(
                     "SELECT COUNT(*) FROM files").fetchone()[0]
-            raw = findex.query_rows(conn, text, limit, exts=exts, kind=kind,
-                                    live=live)
-            rows = [Row(r[0], r[1], r[2], r[3], r[4]) for r in raw]
-            self.msgs.put(("results", gen, rows, total, keep))
+            shown = (text, live)
+            started = False
+            held = []
+            for piece in findex.query_stream(
+                    conn, text, limit, exts=exts, kind=kind, live=live,
+                    snippets=False, stop=lambda: job.cancelled):
+                rows = [Row(r[0], r[1], r[2], r[3], r[4], r[5])
+                        for r in piece]
+                if job.cancelled:
+                    return
+                if keep:
+                    held += rows
+                elif not started:
+                    started = True
+                    self.msgs.put(("results", gen, rows, total, keep,
+                                   shown, False))
+                else:
+                    self.msgs.put(("more", gen, rows))
+            if job.cancelled:
+                return
+            if started:
+                self.msgs.put(("results_done", gen, total))
+            else:
+                self.msgs.put(("results", gen, held, total, keep, shown,
+                               True))
         except sqlite3.OperationalError as exc:
-            self.msgs.put(("search_error", gen, str(exc)))
+            if not job.cancelled:        # stopping one is not an error
+                self.msgs.put(("search_error", gen, str(exc)))
         except Exception as exc:                               # noqa: BLE001
-            self.msgs.put(("search_error", gen,
-                           "{}: {}".format(type(exc).__name__, exc)))
+            if not job.cancelled:
+                self.msgs.put(("search_error", gen,
+                               "{}: {}".format(type(exc).__name__, exc)))
         finally:
+            job.detach()
             if conn is not None:
                 conn.close()
+
+    def _listing_status(self, total):
+        """The status line while a search is still handing rows over."""
+        self.listing_total = total
+        if total is None:
+            self.var_status.set(
+                "{:,} result(s) so far...".format(len(self.rows)))
+        else:
+            self.var_status.set(
+                "{:,} indexed files - type to narrow".format(total))
+
+    def _results_status(self, total):
+        """The status line for a finished search."""
+        n = len(self.rows)
+        if total is None:
+            self.var_status.set("{:,} result(s)".format(n))
+        elif total > n:
+            self.var_status.set(
+                "Showing the {:,} most recent of {:,} indexed "
+                "files - type to narrow".format(n, total))
+        else:
+            self.var_status.set(
+                "All {:,} indexed files - type to narrow".format(total))
 
     def _row_values(self, row, _i):
         """The columns of one result, worked out as it is drawn."""
@@ -2047,15 +2202,20 @@ class FindexApp(findex_tabs.ToolTabs):
         self._apply_sort()
         self.render_rows()
 
-    def _apply_sort(self):
-        """Sort self.rows by the current column (a no-op when none)."""
+    def _apply_sort(self, fresh=False):
+        """Sort self.rows by the current column (a no-op when none).
+        fresh=True sorts into a new list and leaves the old one as it was,
+        which is what lets the list widget carry the selection across."""
         if not self.sort_col:
             return
         key = {"name": lambda r: r.name.lower(),
                "size": lambda r: r.size or 0,
                "modified": lambda r: r.mtime or 0,
                "folder": lambda r: r.folder.lower()}[self.sort_col]
-        self.rows.sort(key=key, reverse=self.sort_desc)
+        if fresh:
+            self.rows = sorted(self.rows, key=key, reverse=self.sort_desc)
+        else:
+            self.rows.sort(key=key, reverse=self.sort_desc)
 
     def selected_row(self):
         return self.results.current()
@@ -2065,6 +2225,32 @@ class FindexApp(findex_tabs.ToolTabs):
         if not row:
             return
         self.set_preview(row.snippet, row.path)
+        if not row.snippet and row.fid is not None and not row.is_dir \
+                and "content:" in self.shown_query[0].lower():
+            # A content search hands its rows over without their snippets
+            # (working one out for every match was most of its cost): the
+            # one for this row is fetched now that it is being looked at.
+            threading.Thread(target=self._snippet_worker,
+                             args=(row, self.var_db.get(), self.shown_query),
+                             daemon=True).start()
+
+    def _snippet_worker(self, row, db, shown):
+        try:
+            conn = findex.open_db_ro(db)
+            try:
+                snip = findex.snippets_for(conn, shown[0], [row.fid],
+                                           live=shown[1]).get(row.fid)
+            finally:
+                conn.close()
+        except Exception:                                      # noqa: BLE001
+            return
+        if snip:
+            self.msgs.put(("call", self._snippet_ready, (row, snip)))
+
+    def _snippet_ready(self, row, snip):
+        row.snippet = snip
+        if self.selected_row() is row:
+            self.set_preview(snip, row.path)
 
     def set_preview(self, snippet, path=""):
         self.preview.configure(state="normal")
@@ -2503,6 +2689,14 @@ class FindexApp(findex_tabs.ToolTabs):
         if not self.rows:
             self.var_status.set("Nothing to export - the list is empty")
             return
+        if self.search_busy:
+            # half a list saved as if it were the whole one helps nobody
+            messagebox.showinfo(
+                "Still listing",
+                "The list is still filling in ({:,} so far). Export it "
+                "once the count at the bottom has stopped."
+                .format(len(self.rows)))
+            return
         path = filedialog.asksaveasfilename(
             title="Export this list",
             initialdir=self.save_dir(),
@@ -2516,8 +2710,24 @@ class FindexApp(findex_tabs.ToolTabs):
             return
         fmt = os.path.splitext(path)[1].lstrip(".").lower() or "csv"
         # the snippet column only means something in a content: or ~ search
-        q = findex.parse_query(self.var_query.get())
+        q = findex.parse_query(self.shown_query[0])
         with_snip = bool(q["content"])
+        if with_snip:
+            # the list was handed over without them (see show_preview)
+            want = [r.fid for r in self.rows
+                    if not r.snippet and r.fid is not None]
+            try:
+                conn = findex.open_db_ro(self.var_db.get())
+                try:
+                    got = findex.snippets_for(conn, self.shown_query[0], want,
+                                              live=self.shown_query[1])
+                finally:
+                    conn.close()
+                for r in self.rows:
+                    if not r.snippet and r.fid in got:
+                        r.snippet = got[r.fid]
+            except sqlite3.Error:
+                pass    # exported without them rather than not at all
         records = [findex.result_record(
             r["path"], r["size"], r["mtime"], r.get("is_dir", False),
             r.get("snippet", "") if with_snip else None) for r in self.rows]
@@ -2678,34 +2888,62 @@ class FindexApp(findex_tabs.ToolTabs):
 
     # -- queue pump --------------------------------------------------------
 
+    def _pump_soon(self):
+        """A search has just gone out: look for its results at the quick
+        rate from now, not when the slow tick next comes round."""
+        try:
+            self.root.after_cancel(self.pump_after)
+        except (AttributeError, tk.TclError):
+            pass
+        self.pump_after = self.root.after(SEARCH_POLL_MS, self._pump)
+
     def _pump(self):
         try:
             while True:
                 msg = self.msgs.get_nowait()
                 kind = msg[0]
                 if kind == "results":
-                    _, gen, rows, total, keep = msg
+                    _, gen, rows, total, keep, shown, done = msg
                     if gen == self.search_gen:
-                        self.rows = rows
+                        old, self.rows = self.rows, rows
+                        self.shown_query = shown
                         if keep:        # a refresh: same order, same place
                             self._apply_sort()
                         else:
                             self.sort_col = None
                         self.render_rows(keep_view=keep)
-                        if total is None:
-                            self.var_status.set(
-                                "{:,} result(s)".format(len(rows)))
-                        elif total > len(rows):
-                            self.var_status.set(
-                                "Showing the {:,} most recent of {:,} indexed "
-                                "files - type to narrow".format(len(rows), total))
+                        if len(old) > BIG_LIST:
+                            # Letting go of a million rows takes a moment:
+                            # not one the window should spend frozen.
+                            threading.Thread(target=_let_go, args=(old,),
+                                             daemon=True).start()
+                        del old
+                        if done:
+                            self.search_busy = False
+                            self._results_status(total)
                         else:
-                            self.var_status.set(
-                                "All {:,} indexed files - type to narrow"
-                                .format(total))
+                            self._listing_status(total)
+                elif kind == "more":
+                    _, gen, rows = msg
+                    if gen == self.search_gen:
+                        self.rows.extend(rows)
+                        self.results.grew()
+                        if self.listing_total is None:
+                            self._listing_status(None)
+                elif kind == "results_done":
+                    _, gen, total = msg
+                    if gen == self.search_gen:
+                        self.search_busy = False
+                        if self.sort_col:
+                            # a column was clicked while rows were still
+                            # arriving: the late ones take their places
+                            self._apply_sort(fresh=True)
+                            self.results.set_rows(self.rows, keep_view=True)
+                        self._results_status(total)
                 elif kind == "search_error":
                     _, gen, err = msg
                     if gen == self.search_gen:
+                        self.search_busy = False
                         self.rows = []
                         self.render_rows()
                         self.var_status.set("Query error: " + err)
@@ -2725,7 +2963,9 @@ class FindexApp(findex_tabs.ToolTabs):
                     if time.time() - self._watch_refresh > 15:
                         self._watch_refresh = time.time()
                         self.refresh_stats()
-                        self.run_search(live=True)
+                        # same list, same place: files changing on disk
+                        # must not send the list back to its top
+                        self.run_search(live=self.shown_query[1], keep=True)
                 elif kind == "watch_end":
                     _, proc, code = msg
                     if self.watch_proc is proc:
@@ -2759,7 +2999,8 @@ class FindexApp(findex_tabs.ToolTabs):
         finally:
             # rescheduled even when a handler raised: one bad message must
             # not stop every later result, progress line and log line
-            self.root.after(POLL_MS, self._pump)
+            self.pump_after = self.root.after(
+                SEARCH_POLL_MS if self.search_busy else POLL_MS, self._pump)
 
     def _finish(self, code):
         self.proc = None
@@ -3138,6 +3379,8 @@ class FindexApp(findex_tabs.ToolTabs):
             self._kill_proc_tree(self.proc)
         if self.watch_proc is not None:
             self._kill_proc_tree(self.watch_proc)
+        if self.search_job is not None:
+            self.search_job.cancel()
             self.watch_proc = None
         self._bg_sync_on_close()
         self.cfg.update({
