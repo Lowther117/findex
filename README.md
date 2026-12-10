@@ -31,6 +31,7 @@ and no machine-specific path is ever stored.
 | `findex_app.py` | build only | build only | Entry point compiled into the standalone exe/app. Not run directly. |
 | `theme.py` | the app | the app | The shared house palettes (Phosphor glass, Phosphor purple, Dark, Light) and ttk styling the window uses. Not run directly. |
 | `findex_tabs.py` | the app | the app | The Duplicates tab. Part of the app; not run directly. |
+| `aiassist.py` | the app | the app | The optional AI: settings, the request and the Ask window (same file as Verbatim and Mailex). Not run directly. |
 | `findex_hash.py` | engine | engine | Content fingerprints and type detection: `findex hash`, `findex dupes --exact / --near / --images`. |
 | `findex_volumes.py` | engine | engine | Follows a drive whose letter or mount point changed. Imported by the engine; not run directly. |
 | `findex_schedule.py` | engine | engine | The background index refresh - registers and removes the OS scheduler job: `findex schedule`. |
@@ -54,6 +55,7 @@ Findex/
   findex_volumes.py   follows a drive whose letter changed
   findex_gui.py       Tkinter desktop app (Search, Index tabs)
   findex_tabs.py      the Duplicates tab
+  aiassist.py         the optional AI (off unless switched on)
   theme.py            phosphor/dark/light palettes + styling for the app
   findex_app.py       entry point for the optional standalone build
   findex.bat          CLI launcher (Windows)
@@ -61,6 +63,8 @@ Findex/
   findex-gui.command  GUI launcher (macOS/Linux) - double-click this
   findex.db           the index          } created on first run,
   findex_gui.json     settings           } always beside these scripts
+  findex-ai.json      optional AI settings and key - only if you
+                      switch it on; never committed
   vendor/             bundled pure-Python libraries (part of the repo)
   .venv-win           Windows environment  } built automatically,
   .venv-mac           macOS environment    } one per platform
@@ -326,6 +330,50 @@ or Light, Ctrl+D cycles them, and the choice is remembered in `findex_gui.json`.
   reads 0% until the next refresh two seconds later; that is how CPU sampling
   works, not a stall. The readout hides itself if the `psutil` component is
   missing.
+
+### Optional AI
+
+Off by default, and while it is off there is no AI button, menu entry or tab
+anywhere in the window: the only trace is **File > Optional AI...**, which is
+where you switch it on. findex does everything else without it and without a
+connection.
+
+Switched on, an **Ask AI...** button appears beside the search box, with the
+same thing in the File menu and on the right-click menu of the results. Select
+the files you want to ask about and press it; with nothing selected it takes
+the files listed, up to the first 400. Its window offers **Summarise each file**, **Key
+facts, names and dates** and **Compare them**, or you type your own question,
+and follow-up questions carry on the same conversation. Answers name the file
+each point comes from, and can be copied or saved as a text file.
+
+- **What is sent:** the path and the text of each chosen file, as the index
+  already holds it (extracted afresh if the index has none), plus your
+  question. A file with no readable text goes by name only and the window
+  says so. Nothing goes until you press a button in that window; **Show the
+  text that goes** shows exactly what will be sent, and the window says where
+  it is going and roughly what it will cost first.
+- **Where it goes:** to Anthropic's Claude under your own API key (from
+  console.anthropic.com; there is no free tier, so it costs a little per use),
+  or to a model running on this computer through
+  [Ollama](https://ollama.com), in which case nothing leaves the machine and
+  it costs nothing.
+- **The key** is kept in `findex-ai.json` beside `findex_gui.json`, readable
+  only by you, and is never part of the app or this repository. Switching the
+  AI off keeps the key but removes the button and menu entries.
+- **Limits:** one request holds about 300,000 tokens, roughly 600 pages of
+  text, and at most 400 files. Files that do not fit are left out or cut
+  short and the window names them. It answers from the files you chose, not
+  from the whole index: search first, then ask.
+- **Cost:** Opus 5.5 is the default (about $4 in, $20 out per million tokens
+  when this was written, 10 December 2026); Haiku 5.5 is the cheap one, Fable
+  5.2 the dearest. Follow-up questions about the same files cost far less
+  than the first.
+- The answer is a draft. Check anything that matters against the files.
+
+The Claude route needs the `anthropic` package. The app offers to install it
+with the other optional components and the build scripts try it; if it is
+missing the settings window says so and nothing else is affected. A standalone
+build is about 27 MB larger for it.
 
 ## CLI
 

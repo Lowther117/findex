@@ -193,6 +193,8 @@ if ! "$PY" -c "import watchdog" >/dev/null 2>&1; then
     fi
 fi
 pipget "psutil>=6.0,<8"                "resource monitor"
+# Anthropic's library, for the optional AI (off unless switched on in the app).
+pipget "anthropic>=2,<3"               "optional AI (Claude)"
 pipget "pyobjc-framework-Vision>=10.0,<14" "built-in OCR"
 if [ -n "$MISSING" ]; then
     printf '\n   NOTE: these could not be installed and will be absent from\n'
@@ -214,6 +216,7 @@ COLLECT=""
 "$PY" -c "import mutagen"     >/dev/null 2>&1 && COLLECT="$COLLECT --collect-submodules mutagen"
 "$PY" -c "import extract_msg" >/dev/null 2>&1 && COLLECT="$COLLECT --collect-all extract_msg"
 "$PY" -c "import pymupdf"     >/dev/null 2>&1 && COLLECT="$COLLECT --collect-all pymupdf"
+"$PY" -c "import anthropic"   >/dev/null 2>&1 && COLLECT="$COLLECT --collect-all anthropic"
 # shellcheck disable=SC2086  # COLLECT is a flag list and must word-split
 "$PY" -m PyInstaller --noconfirm --clean --windowed --name findex \
     --osx-bundle-identifier com.lowther.findex \

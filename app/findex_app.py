@@ -106,6 +106,7 @@ def selftest():
         print("engine     : FAILED - {}".format(exc))
 
     for label, mod in (("watchdog (live updates)", "watchdog.observers"),
+                       ("anthropic (optional AI)", "anthropic"),
                        ("Vision (macOS OCR)", "Vision"),
                        ("winrt (Windows OCR)", "winrt.windows.media.ocr")):
         if mod == "Vision" and sys.platform != "darwin":

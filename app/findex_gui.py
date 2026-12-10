@@ -52,6 +52,7 @@ sys.modules.setdefault("findex_gui", sys.modules[__name__])
 import findex  # noqa: E402
 import findex_volumes  # noqa: E402  - follows a drive whose letter changed
 import theme   # noqa: E402  - the shared house palettes (phosphor/dark/light) + ttk styling
+import aiassist  # noqa: E402  - the optional AI: off, and invisible, unless switched on
 import findex_tabs  # noqa: E402  - the Duplicates tab
 import findex_schedule  # noqa: E402  - the background refresh (OS scheduler)
 
@@ -62,6 +63,7 @@ HERE = findex.HERE
 SETTINGS_PATH = os.path.join(HERE, "findex_gui.json")
 FINDEX_PY = os.path.join(_SCRIPT_DIR, "findex.py")
 DEFAULT_DB = os.path.join(HERE, "findex.db")
+AI_PATH = os.path.join(HERE, "findex-ai.json")   # the optional AI's switch and API key
 
 POLL_MS = 100            # queue drain interval
 SEARCH_POLL_MS = 10      # ...while a search is out: its results show at once
@@ -202,6 +204,7 @@ PIP_PINS = {
     "extract-msg": "extract-msg>=0.54,<1",
     "watchdog": "watchdog>=6.0,<8",
     "psutil": "psutil>=6.0,<8",
+    "anthropic": "anthropic>=2,<3",
     "pyobjc-framework-Vision": "pyobjc-framework-Vision>=10.0,<14",
     # The winrt-Windows.* projection packages need a matching runtime, so
     # capping the runtime pins the whole set - same as build-exe.bat.
@@ -332,6 +335,8 @@ def missing_packages():
         missing.append("watchdog")         # live index updates
     if iu.find_spec("psutil") is None:
         missing.append("psutil")           # CPU / memory readout
+    if iu.find_spec("anthropic") is None:
+        missing.append("anthropic")        # the optional AI's Claude option
     if sys.platform == "darwin" and iu.find_spec("Vision") is None:
         missing.append("pyobjc-framework-Vision")   # macOS built-in OCR
     if os.name == "nt":
@@ -695,6 +700,28 @@ def fmt_time(mtime):
 # ---------------------------------------------------------------------------
 # The results list
 # ---------------------------------------------------------------------------
+
+AI_SYSTEM = """You are helping someone get answers from files on their own computer that a search has found. \
+Each file is given with its full path, size and date, then the text that could be read from it. That text was \
+extracted by software, some of it by OCR, so layout is lost: tables arrive as runs of words, and scanned pages \
+can have misread characters. Say when a passage is too garbled to rely on. Some files have no readable text and \
+are listed by name only: do not guess at what is in them. When you answer, name the file each point comes from \
+(the file name is enough unless two share a name), and say so plainly when the files disagree with each other."""
+AI_PRESETS = [
+    ("Summarise each file",
+     "Say what each of these files is and summarise it in a few lines, one file at a time, under its file name. "
+     "Then say briefly what they have in common and where they differ."),
+    ("Key facts, names and dates",
+     "Pull out the key facts from these files: the people and organisations named, the dates, the amounts and "
+     "reference numbers, and what each is about. Give the file each one comes from."),
+    ("Compare them",
+     "Compare these files: what is the same in all of them, what differs between them, and anything where one "
+     "contradicts another. Quote the differing words and name the files."),
+]
+AI_LABEL_FILE = "Ask AI about the selected files..."
+AI_LABEL_CTX = "Ask AI about these files..."
+AI_MAX_FILES = 400     # the most files looked at for one question; a request rarely holds more
+
 
 class Row:
     """One result. A slotted object rather than a dict: with the whole
@@ -1378,8 +1405,11 @@ class FindexApp(findex_tabs.ToolTabs):
                       command=self.choose_save_dir)
         m.add_command(label="Reset to Downloads", command=self.reset_save_dir)
         m.add_separator()
+        m.add_command(label="Optional AI...", command=self.ai_settings)
+        m.add_separator()
         m.add_command(label="Quit", command=self.on_close)
         bar.add_cascade(label="File", menu=m)
+        self.menu_file = m
 
         accel = "Cmd" if sys.platform == "darwin" else "Ctrl"
         m = tk.Menu(bar, tearoff=0)
@@ -1705,6 +1735,9 @@ class FindexApp(findex_tabs.ToolTabs):
         btn.pack(side="left", padx=(8, 0))
         self.tip(btn, "Run the search now - the same as pressing Enter.")
 
+        self._search_top = top
+        self.btn_ai = None               # made only when the optional AI is on
+
         self.type_box = ttk.Combobox(top, textvariable=self.var_exts,
                                      width=17, height=28,
                                      values=["All types"],
@@ -1819,6 +1852,7 @@ class FindexApp(findex_tabs.ToolTabs):
                              command=self.export_results_ui)
         self.ctx.add_separator()
         self.ctx.add_command(label="Delete...", command=self.delete_files)
+        self._ai_refresh()
 
     def _build_index_tab(self):
         left = ttk.LabelFrame(self.tab_index, text="Folders to index")
@@ -3356,6 +3390,127 @@ class FindexApp(findex_tabs.ToolTabs):
             "starting with the term, then newest. Content results are\n"
             "relevance-ranked.\n\n"
             "Types box: pdf, docx, xlsx - or the folders entry. Blank = all.")
+
+    # -- the optional AI ---------------------------------------------------
+    #
+    # Off unless switched on under File > Optional AI. While it is off the
+    # only trace of it is that one menu entry: the button, the File entry
+    # and the right-click entry below are not made at all.
+
+    def _ai_refresh(self):
+        """Make, or take away, everything that offers the AI."""
+        on = aiassist.enabled(AI_PATH)
+        self.ai_on = on
+        for menu, label in ((self.menu_file, AI_LABEL_FILE), (self.ctx, AI_LABEL_CTX)):
+            try:
+                i = menu.index(label)
+            except tk.TclError:
+                i = None
+            if i is not None:
+                menu.delete(i)
+                if menu is self.ctx:
+                    menu.delete(i - 1)           # its separator
+        if self.btn_ai is not None:
+            self.btn_ai.destroy()
+            self.btn_ai = None
+        if not on:
+            return
+        self.menu_file.insert_command(self.menu_file.index("Optional AI..."), label=AI_LABEL_FILE,
+                                      command=self.ask_ai)
+        self.ctx.add_separator()
+        self.ctx.add_command(label=AI_LABEL_CTX, command=self.ask_ai)
+        self.btn_ai = ttk.Button(self._search_top, text="Ask AI...", command=self.ask_ai)
+        self.btn_ai.pack(side="left", padx=(8, 0))
+        self.tip(self.btn_ai,
+                 "Ask questions of the selected files, or of the first files "
+                 "listed when none is selected. Their text is read from the "
+                 "index; nothing is sent until you press a button in the "
+                 "window that opens, which shows the text first.")
+
+    def ai_settings(self):
+        aiassist.open_settings(self.root, "findex", AI_PATH, self.pal,
+                               on_change=self._ai_changed)
+
+    def _ai_changed(self, on):
+        self._ai_refresh()
+        self.var_status.set("The AI is switched on: Ask AI is beside the search box."
+                            if on else "The AI is switched off.")
+
+    def ask_ai(self):
+        if not getattr(self, "ai_on", False):
+            return
+        rows = [r for r in self.selected_rows() if not r.is_dir]
+        chosen = bool(rows)
+        if not rows:
+            rows = [r for r in self.rows[:AI_MAX_FILES * 2] if not r.is_dir]
+        if not rows:
+            messagebox.showinfo("findex", "There are no files listed to ask about.")
+            return
+        more = max(0, len(rows) - AI_MAX_FILES)
+        rows = rows[:AI_MAX_FILES]
+        desc = "{:,} selected file{}".format(len(rows), "" if len(rows) == 1 else "s") if chosen \
+            else "the first {:,} files listed (none was selected)".format(len(rows))
+        self.var_status.set("Reading {} for the AI window...".format(desc))
+        threading.Thread(target=self._ai_gather, args=(rows, self.var_db.get(), desc, more),
+                         daemon=True).start()
+
+    def _ai_gather(self, rows, db, desc, more):
+        """Worker thread: the text of each file, from the index where it is
+        there (that is what the search matched), read afresh otherwise."""
+        room = int(aiassist.MAX_SEND_TOKENS * aiassist.CHARS_PER_TOKEN) - 2000
+        parts, left, unreadable = [], [], 0
+        conn = None
+        try:
+            conn = findex.open_db_ro(db)
+        except Exception:                                      # noqa: BLE001
+            conn = None
+        try:
+            for row in rows:
+                if room <= 0:
+                    left.append(row.path)
+                    continue
+                text = ""
+                if conn is not None and row.fid is not None:
+                    try:
+                        got = conn.execute("SELECT body FROM docs WHERE rowid=?", (row.fid,)).fetchone()
+                        text = (got[0] or "") if got else ""
+                    except Exception:                          # noqa: BLE001
+                        text = ""
+                ext = os.path.splitext(row.path)[1].lower()
+                if not text and findex.can_extract(ext) and os.path.isfile(findex.lp(row.path)):
+                    try:
+                        text = findex.extract_one(row.path)[3]
+                    except Exception:                          # noqa: BLE001
+                        text = ""
+                head = "Path: {}\nSize: {}   Modified: {}\n\n".format(
+                    row.path, human_bytes(row.size), fmt_time(row.mtime))
+                if not text.strip():
+                    unreadable += 1
+                    text = "(no readable text in this file: it is listed by name only)"
+                need = len(head) + len(text) + len(row.name) + 40
+                if need > room and parts:
+                    left.append(row.path)
+                    room = 0                 # stop reading: what follows is only named
+                    continue
+                parts.append((row.name, head + text))   # one file too long on its own still goes: the window cuts it
+                room -= need
+        finally:
+            if conn is not None:
+                conn.close()
+        notes = []
+        if unreadable:
+            notes.append("{:,} of the files have no readable text and go by name only.".format(unreadable))
+        if more:
+            notes.append("Only the first {:,} files were looked at; {:,} more are not included.".format(
+                AI_MAX_FILES, more))
+        self.msgs.put(("call", self._ai_open, (parts, left, desc, " ".join(notes))))
+
+    def _ai_open(self, parts, left, desc, note):
+        self.var_status.set("Read {} for the AI window. Nothing has been sent.".format(desc))
+        aiassist.AskWindow(self.root, "findex", AI_PATH, self.pal, "Ask AI - " + desc, parts, "files",
+                           AI_SYSTEM, AI_PRESETS,
+                           save_dir=lambda: findex.default_save_dir(self.cfg.get("save_dir") or None),
+                           save_name="findex - answer", note=note, ui_font=self.ui_family, left_out=left)
 
     def show_about(self):
         messagebox.showinfo(

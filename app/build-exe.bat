@@ -106,6 +106,8 @@ if errorlevel 1 set "MISSING=%MISSING% PDF text"
 call :pipget "mutagen>=1.47,<2" "media tags"
 call :pipget "watchdog>=6.0,<8" "live updates"
 call :pipget "psutil>=6.0,<8" "resource monitor"
+rem Anthropic's library, for the optional AI (off unless switched on in the app).
+call :pipget "anthropic>=2,<3" "optional-AI"
 
 echo    Outlook messages...
 rem extract-msg on its own still trips "resolution-too-deep": pip backtracks
@@ -140,6 +142,7 @@ set "COLLECT="
 "%PY%" -c "import pymupdf" >nul 2>&1 && set "COLLECT=%COLLECT% --collect-all pymupdf"
 "%PY%" -c "import mutagen" >nul 2>&1 && set "COLLECT=%COLLECT% --collect-submodules mutagen"
 "%PY%" -c "import watchdog" >nul 2>&1 && set "COLLECT=%COLLECT% --collect-submodules watchdog"
+"%PY%" -c "import anthropic" >nul 2>&1 && set "COLLECT=%COLLECT% --collect-all anthropic"
 
 rem ---------------------------------------------------------------------
 rem 3. Build

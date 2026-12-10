@@ -6,6 +6,7 @@
 findex.db
 findex.db-*
 findex_gui.json
+findex-ai.json
 
 # noise
 __pycache__/
