@@ -40,6 +40,41 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures import TimeoutError as FuturesTimeout
 from concurrent.futures.process import BrokenProcessPool
 
+
+def _hide_child_consoles():
+    """Windows: start EVERY child program without a console window.
+
+    The engine runs with no visible console (CREATE_NO_WINDOW from the
+    desktop app, pythonw from the scheduler, or a windowed exe in the
+    standalone build). A console program it starts - tesseract for OCR,
+    or the `cmd /c ver` that Python's own platform module falls back to
+    when PyMuPDF asks which OS it is on - then gets a brand-new console
+    window of its own, which is what kept flashing up while indexing.
+    Patching Popen once here covers our calls and any library's, in the
+    engine, its worker processes and the desktop app alike. A caller that
+    asks for a console on purpose (CREATE_NEW_CONSOLE, DETACHED_PROCESS)
+    keeps it."""
+    if os.name != "nt":
+        return
+    import subprocess
+    popen = subprocess.Popen
+    if getattr(popen, "_findex_no_window", False):
+        return
+    base_init = popen.__init__
+
+    def __init__(self, *args, **kwargs):
+        if len(args) < 14:             # creationflags not passed by position
+            flags = kwargs.get("creationflags") or 0
+            if not flags & (0x00000010 | 0x00000008):
+                kwargs["creationflags"] = flags | 0x08000000
+        base_init(self, *args, **kwargs)
+
+    popen.__init__ = __init__
+    popen._findex_no_window = True
+
+
+_hide_child_consoles()
+
 # ----------------------------------------------------------------------------
 # Configuration
 # ----------------------------------------------------------------------------
@@ -537,7 +572,9 @@ def _ocr_tesseract(png):
         return None
     try:
         r = subprocess.run([tess, "stdin", "stdout", "--psm", "3"],
-                           input=png, capture_output=True, timeout=120)
+                           input=png, capture_output=True, timeout=120,
+                           **({"creationflags": 0x08000000}    # no window
+                              if os.name == "nt" else {}))
     except subprocess.TimeoutExpired:
         return None                    # one slow page; the engine is fine
     except OSError as exc:
