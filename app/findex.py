@@ -36,9 +36,9 @@ import sqlite3
 import sys
 import time
 import zipfile
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from concurrent.futures import TimeoutError as FuturesTimeout
-from concurrent.futures.process import BrokenProcessPool
+import collections
+import multiprocessing as _mp
+from multiprocessing.connection import wait as _mp_wait
 
 
 def _hide_child_consoles():
@@ -159,8 +159,8 @@ CHUNK = 4000
 NAME_CHUNK = 8000
 
 # OCR of scanned PDFs and of image files (opt-in via --ocr): pages are
-# rendered and read with the OS's own engine or tesseract. Capped so one
-# huge scan cannot stall the whole run.
+# rendered and read with the OS's own engine or tesseract. Capped in pages
+# and in time (OCR_FILE_BUDGET) so one huge scan cannot stall the run.
 OCR_MAX_PAGES = 20
 OCR_MAX_SIDE = 2500      # an image is shrunk to this many px on its longest
                          # side before OCR - plenty for text, kind to the engine
@@ -656,9 +656,10 @@ def _pdf_ocr(path):
     """Render the first OCR_MAX_PAGES pages and read them with the best
     available OCR engine."""
     out = []
+    t0 = time.time()
     with _fitz_open(path) as doc:
         for i, page in enumerate(doc):
-            if i >= OCR_MAX_PAGES:
+            if i >= OCR_MAX_PAGES or time.time() - t0 > OCR_FILE_BUDGET:
                 break
             png = page.get_pixmap(dpi=150).tobytes("png")
             text = _ocr_png(png)
@@ -778,7 +779,10 @@ def _image(path):
             return ""
         raise
     out = []
+    t0 = time.time()
     for png in pages:
+        if time.time() - t0 > OCR_FILE_BUDGET:
+            break                      # the rest of a huge multi-page scan
         text = _ocr_png(png)
         if text:
             out.append(text)
@@ -1355,144 +1359,367 @@ ON CONFLICT(path) DO UPDATE SET
 # it yields NULL.
 
 
+# Errors worth another try on the next run even though the file has not
+# changed (LIKE patterns over the stored "Type: message"). Anything else - a
+# damaged file, a password, a crash or hang of the reader ("extractor ...")
+# - is left alone until the file changes.
+RETRY_ERRORS = ("PermissionError:%", "OSError:%", "FileNotFoundError:%",
+                "BlockingIOError:%", "TimeoutError:%", "InterruptedError:%",
+                "MemoryError:%", "ImportError:%", "ModuleNotFoundError:%",
+                "%not installed%", "%being used by another process%",
+                "%Permission denied%")
+
+
 DROP_TEXT = ("DELETE FROM docs WHERE rowid IN "
              "(SELECT id FROM files WHERE path=? AND chars>0)")
 
 
-def _stall_limit():
-    """Seconds an extraction batch may go without a single result before the
-    workers are taken to be hung. Generous: an OCR'd scan is up to
-    OCR_MAX_PAGES pages at tesseract's 120 s per page."""
-    return OCR_MAX_PAGES * 120 + 60 if OCR_ENABLED else 300
+# Per-file time limits. A file that takes longer than this has hung its
+# worker (a native library stuck in a loop, an OCR call that never comes
+# back): that one worker is killed and replaced, the file is recorded as an
+# error, and everything else carries on meanwhile. Before, a hang was only
+# noticed once EVERY worker had gone quiet - typically on the very last
+# files of a run, which is what sat at 99% for up to an hour and a half
+# with OCR on - and then the whole pool was torn down.
+FILE_LIMIT = 120            # seconds for one file's text
+OCR_FILE_BUDGET = 240       # OCR stops starting new pages after this long
+                            # on one file; the pages read so far are kept
+
+# Read one at a time: the slow types. Everything else goes to a worker in
+# small groups, which saves round trips on folders of small text files.
+_SOLO_EXTS = frozenset({".pdf", ".msg", ".doc", ".xls", ".ppt", ".epub"}
+                       | IMAGE_EXTS)
+_GROUP = 16                 # light files per job
+_GROUP_CHARS = 600          # ...and at most this much path text per job
+
+
+def _file_limit(path):
+    ext = os.path.splitext(path)[1].lower()
+    if OCR_ENABLED and (ext == ".pdf" or ext in IMAGE_EXTS):
+        return OCR_FILE_BUDGET + 180    # + one slow page + slack
+    return FILE_LIMIT
+
+
+def _extract_worker(conn):
+    """Worker process: extract every file it is sent, answering file by
+    file so the parent always knows which file a worker is on."""
+    try:
+        conn.send("ready")
+        while True:
+            job = conn.recv()
+            if job is None:
+                return
+            for path in job:
+                conn.send(extract_one(path))
+    except (EOFError, OSError, KeyboardInterrupt):
+        return
+
+
+class _Worker:
+    __slots__ = ("proc", "conn", "pending", "jobs", "since", "ready")
+
+    def __init__(self, proc, conn):
+        self.proc = proc
+        self.conn = conn
+        self.pending = collections.deque()   # sent, not answered, in order
+        self.jobs = collections.deque()      # sizes of the jobs in `pending`
+        self.since = time.time()             # last sign of life
+        self.ready = False
+
+
+class WorkersFailed(RuntimeError):
+    """The worker processes cannot start at all on this machine."""
 
 
 class ExtractPool:
-    """The worker processes, replaceable: a worker that crashes (a native
-    library falling over on one bad file) breaks a ProcessPoolExecutor for
-    good, and one that hangs never hands its result back. Either used to end
-    or stall the whole run - and, the file still being there, every later
-    run too."""
+    """Text extraction across worker processes, fed while the walk is still
+    going, so reading overlaps finding.
+
+    Each worker gets at most two jobs at a time (one running, one waiting in
+    its pipe) and answers per file. That gives a per-file time limit: a
+    worker silent for longer than its current file allows is killed and
+    replaced, the file recorded as an error and the rest of its queue handed
+    back. A worker that crashes is treated the same way. Workers are only
+    started when there is something to read, so a run where nothing changed
+    starts none."""
 
     def __init__(self, workers):
-        self.workers = workers
-        self.ex = ProcessPoolExecutor(max_workers=workers)
+        self.size = max(1, int(workers))
+        self.todo = collections.deque()
+        self.workers = []
+        self.ctx = _mp.get_context()
+        self.start_failures = 0
 
-    def reset(self):
-        self.close(kill=True)
-        self.ex = ProcessPoolExecutor(max_workers=self.workers)
+    def add(self, path):
+        self.todo.append(path)
 
-    def close(self, kill=False):
-        ex = self.ex
-        if kill:
-            # A hung worker would otherwise keep the run (and its exit)
-            # waiting for it forever.
-            for proc in list((getattr(ex, "_processes", None) or {}).values()):
-                try:
-                    proc.terminate()
-                except Exception:                              # noqa: BLE001
-                    pass
+    def outstanding(self):
+        return len(self.todo) + sum(len(w.pending) for w in self.workers)
+
+    def _spawn(self):
+        here, there = self.ctx.Pipe()
+        proc = self.ctx.Process(target=_extract_worker, args=(there,),
+                                daemon=True)
+        proc.start()
+        there.close()
+        self.workers.append(_Worker(proc, here))
+
+    def _next_job(self):
+        first = self.todo.popleft()
+        job = [first]
+        if os.path.splitext(first)[1].lower() in _SOLO_EXTS:
+            return job
+        chars = len(first)
+        while (self.todo and len(job) < _GROUP
+               and os.path.splitext(self.todo[0])[1].lower() not in _SOLO_EXTS
+               and chars + len(self.todo[0]) <= _GROUP_CHARS):
+            chars += len(self.todo[0])
+            job.append(self.todo.popleft())
+        return job
+
+    def _give(self, w):
+        """Top a worker up to two jobs. The second waits in its pipe, which
+        on Windows holds only a few KB and blocks the sender when full - so
+        it is only sent when small, never while a worker could be stuck."""
+        while self.todo and len(w.jobs) < 2:
+            job = self._next_job()
+            if w.jobs and sum(len(p.encode("utf-8", "surrogatepass"))
+                              for p in job) > 2000:
+                self.todo.extendleft(reversed(job))
+                return
+            if not w.pending:
+                w.since = time.time()
+            try:
+                w.conn.send(job)
+            except (OSError, ValueError):
+                self.todo.extendleft(reversed(job))
+                return
+            w.pending.extend(job)
+            w.jobs.append(len(job))
+
+    def _feed(self):
+        for w in self.workers:
+            if not self.todo:
+                return
+            self._give(w)
+        # more workers while there is still work no running one can take
+        while self.todo and len(self.workers) < self.size:
+            self._spawn()
+            self._give(self.workers[-1])
+
+    def _received(self, w, res):
+        w.since = time.time()
+        if res == "ready":
+            w.ready = True
+            self.start_failures = 0
+            return None
+        w.pending.popleft()
+        w.jobs[0] -= 1
+        if not w.jobs[0]:
+            w.jobs.popleft()
+        return res
+
+    def _drop(self, w, why):
+        """Kill a worker. With `why`, the file it was on is blamed and
+        returned as an error result; the rest of its queue goes back."""
+        self.workers.remove(w)
         try:
-            ex.shutdown(wait=not kill, cancel_futures=True)
+            w.proc.kill()
         except Exception:                                      # noqa: BLE001
             pass
+        try:
+            w.conn.close()
+        except Exception:                                      # noqa: BLE001
+            pass
+        try:
+            w.proc.join(2)
+        except Exception:                                      # noqa: BLE001
+            pass
+        if not w.ready:
+            # It died before it could read anything: the machine cannot
+            # start workers, which is no fault of the file. Nobody is
+            # blamed; after a few in a row the run stops and says so,
+            # instead of marking every file as one that crashed.
+            self.todo.extendleft(reversed(w.pending))
+            self.start_failures += 1
+            if self.start_failures >= 3:
+                raise WorkersFailed(
+                    "the text-reading worker processes could not start "
+                    "(exit code {})".format(w.proc.exitcode))
+            return None
+        path = w.pending.popleft()
+        self.todo.extendleft(reversed(w.pending))
+        sys.stderr.write("{}: {}\n".format(why, path))
+        sys.stderr.flush()
+        return path, "error", why, ""
 
-
-def _extract_many(paths):
-    """Worker entry point for a small group of files (fewer round trips)."""
-    return [extract_one(p) for p in paths]
-
-
-def _extract_round(pool, parts, limit):
-    """Extract each group of paths in `parts` across the pool, yielding
-    results as they arrive. Returns the groups still outstanding, in the
-    order they were submitted, if the pool broke or stalled - [] otherwise."""
-    pending = {}
-    submitted = 0
-    try:
-        for part in parts:
-            pending[pool.ex.submit(_extract_many, part)] = submitted
-            submitted += 1
-    except (BrokenProcessPool, RuntimeError):
-        pass                           # a worker already died: retried below
-    failed = []
-    while pending:
-        done, _ = wait(pending, timeout=limit, return_when=FIRST_COMPLETED)
-        if not done:                   # nothing finished in `limit` seconds
-            break
-        for fut in done:
-            i = pending.pop(fut)
-            if fut.exception() is not None:
-                failed.append(i)
+    def pump(self, timeout=0.0):
+        """Hand out work, then collect whatever results are ready, waiting
+        up to `timeout` seconds for the first. Returns a list of
+        (path, status, error, text)."""
+        self._feed()
+        out = []
+        busy = [w for w in self.workers if w.pending or not w.ready]
+        if not busy:
+            return out
+        now = time.time()
+        due = min(w.since + (_file_limit(w.pending[0]) if w.pending
+                             else FILE_LIMIT) for w in busy)
+        ready = _mp_wait([w.conn for w in busy],
+                         max(0.0, min(timeout, due - now)))
+        for w in busy:
+            if w.conn not in ready:
                 continue
-            for result in fut.result():
-                yield result
-    left = sorted(failed + list(pending.values()))
-    left.extend(range(submitted, len(parts)))
-    return [parts[i] for i in left]
-
-
-def extract_batch(pool, paths):
-    """Yield (path, status, error, text) for every path, whatever the
-    workers do. After a crash or a stall the pool is rebuilt; the files
-    that were in flight (the oldest outstanding ones) are re-run one at a
-    time to find the culprit, which is recorded as an error, and the rest
-    go back to the pool."""
-    limit = _stall_limit()
-    parts = [paths[i:i + 8] for i in range(0, len(paths), 8)]
-    while parts:
-        parts = yield from _extract_round(pool, parts, limit)
-        if not parts:
-            return
-        pool.reset()
-        # At most every worker, plus the queue in front of them, held work.
-        n = pool.workers * 2 + 1
-        suspects, parts = parts[:n], parts[n:]
-        for path in (p for part in suspects for p in part):
             try:
-                yield pool.ex.submit(extract_one, path).result(timeout=limit)
-                continue
-            except FuturesTimeout:
-                why = ("extractor timed out on this file (no result in "
-                       "{} s)".format(limit))
+                while True:
+                    res = self._received(w, w.conn.recv())
+                    if res is not None:
+                        out.append(res)
+                    if not w.conn.poll():
+                        break
+            except (EOFError, OSError):
+                res = self._drop(w, "extractor crashed on this file")
+                if res is not None:
+                    out.append(res)
+        now = time.time()
+        for w in list(self.workers):
+            limit = _file_limit(w.pending[0]) if w.pending else FILE_LIMIT
+            if (w.pending or not w.ready) and now - w.since > limit:
+                res = self._drop(w, "extractor timed out on this file (no "
+                                    "result in {} s)".format(limit))
+                if res is not None:
+                    out.append(res)
+        self._feed()
+        return out
+
+    def close(self):
+        for w in self.workers:
+            try:
+                w.conn.send(None)
             except Exception:                                  # noqa: BLE001
-                why = "extractor crashed on this file"
-            sys.stderr.write("{}: {}\n".format(why, path))
-            pool.reset()
-            yield path, "error", why, ""
+                pass
+        end = time.time() + 2
+        for w in self.workers:
+            try:
+                w.proc.join(max(0.0, end - time.time()))
+            except Exception:                                  # noqa: BLE001
+                pass
+            if w.proc.is_alive():
+                try:
+                    w.proc.kill()
+                    w.proc.join(1)
+                except Exception:                              # noqa: BLE001
+                    pass
+            try:
+                w.conn.close()
+            except Exception:                                  # noqa: BLE001
+                pass
+        self.workers = []
 
 
-def flush(conn, pool, batch, stats):
-    """Extract a batch in parallel and write the results in one transaction."""
-    meta = {}
-    for rec in batch:
-        meta[rec[0]] = rec
-    paths = [rec[0] for rec in batch]
-    now = time.time()
-    cur = conn.cursor()
-    cur.execute("BEGIN")
-    for path, status, error, text in extract_batch(pool, paths):
-        _, name, ext, size, mtime = meta[path]
-        values = (path, name, ext, size, mtime, now,
-                  len(text), status, error or None, 0)
-        if USE_RETURNING:
-            fid = cur.execute(UPSERT + " RETURNING id", values).fetchone()[0]
-        else:
-            cur.execute(UPSERT, values)
-            fid = cur.execute("SELECT id FROM files WHERE path=?",
-                              (path,)).fetchone()[0]
-        cur.execute("DELETE FROM docs WHERE rowid=?", (fid,))
-        if text:
-            cur.execute("INSERT INTO docs(rowid, body) VALUES (?, ?)", (fid, text))
-        stats[status] = stats.get(status, 0) + 1
-        stats["done"] += 1
-        if stats["done"] % 250 == 0:
-            # Commit as results arrive. The write lock is otherwise held for
-            # the whole batch's extraction time (minutes on big PDFs), and
-            # everything else that writes - live updates, the app's deletes -
-            # waits behind it or gives up.
-            conn.commit()
-            cur.execute("BEGIN")
-    conn.commit()
+def write_result(cur, res, info, now, stats):
+    """Store one extraction result: the file's row and its text."""
+    path, status, error, text = res
+    name, ext, size, mtime = info
+    values = (path, name, ext, size, mtime, now,
+              len(text), status, error or None, 0)
+    if USE_RETURNING:
+        fid = cur.execute(UPSERT + " RETURNING id", values).fetchone()[0]
+    else:
+        cur.execute(UPSERT, values)
+        fid = cur.execute("SELECT id FROM files WHERE path=?",
+                          (path,)).fetchone()[0]
+    cur.execute("DELETE FROM docs WHERE rowid=?", (fid,))
+    if text:
+        cur.execute("INSERT INTO docs(rowid, body) VALUES (?, ?)", (fid, text))
+    stats[status] = stats.get(status, 0) + 1
+    stats["done"] += 1
+
+
+class IndexWriter:
+    """The index run's database writes, on a thread of their own with their
+    own connection, so finding files (the walk) and storing them overlap
+    instead of taking turns - SQLite lets other Python threads run while it
+    works. Commits every 250 rows or every second, and whenever the queue
+    runs dry: the write lock is never held for long, so live updates and
+    the app's deletes are not kept waiting."""
+
+    def __init__(self, db, stats):
+        import queue
+        import threading
+        self.db = db
+        self.stats = stats
+        self.q = queue.Queue(maxsize=64)
+        self.error = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def results(self, results, infos):
+        self._put(("res", results, infos))
+
+    def names(self, batch):
+        self._put(("names", batch, None))
+
+    def _put(self, item):
+        if self.error is not None:
+            raise self.error
+        self.q.put(item)
+
+    def finish(self):
+        """Wait for every queued write to be stored; re-raise its error."""
+        self.q.put(None)
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def _run(self):
+        import queue
+        conn = None
+        try:
+            conn = open_db(self.db)
+            cur = conn.cursor()
+            n, since = 0, time.time()
+            while True:
+                try:
+                    item = self.q.get(timeout=0.5)
+                except queue.Empty:
+                    item = "idle"
+                if item is None or item == "idle" or item[0] == "names":
+                    if conn.in_transaction:
+                        conn.commit()
+                    n = 0
+                    if item is None:
+                        break
+                    if item == "idle":
+                        continue
+                    flush_names(conn, item[1], self.stats)
+                    continue
+                _, results, infos = item
+                if not conn.in_transaction:
+                    cur.execute("BEGIN")
+                    since = time.time()
+                now = time.time()
+                for res, info in zip(results, infos):
+                    write_result(cur, res, info, now, self.stats)
+                n += len(results)
+                if n >= 250 or now - since >= 1.0:
+                    conn.commit()
+                    n = 0
+        except BaseException as exc:                           # noqa: BLE001
+            self.error = exc
+            try:                    # unblock a producer waiting on a full queue
+                while True:
+                    self.q.get_nowait()
+            except Exception:                                  # noqa: BLE001
+                pass
+        finally:
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.commit()
+                    conn.close()
+                except Exception:                              # noqa: BLE001
+                    pass
 
 
 def flush_names(conn, batch, stats):
@@ -1514,16 +1741,19 @@ def flush_names(conn, batch, stats):
     stats["listed"] += len(batch)
 
 
-def emit_progress(stats, start):
+def emit_progress(stats, start, phase=1, todo=0):
     """Machine-readable progress line consumed by findex_gui. Harmless noise
     for a human reading the console. `done` folds in name-only records so the
-    GUI's "updated" counter reflects all rows written this run."""
+    GUI's "updated" counter reflects all rows written this run; `text` is
+    the files read for their contents and `todo` those still to read.
+    phase: 1 finding files, 2 reading the last ones, 3 tidying up."""
     print("@P seen={} done={} unchanged={} ok={} empty={} error={} "
-          "skipped={} elapsed={:.1f}"
+          "skipped={} text={} todo={} phase={} elapsed={:.1f}"
           .format(stats["seen"], stats["done"] + stats["listed"],
                   stats["unchanged"], stats.get("ok", 0),
                   stats.get("empty", 0), stats.get("error", 0),
-                  stats["skipped"], time.time() - start), flush=True)
+                  stats["skipped"], stats["done"], todo, phase,
+                  time.time() - start), flush=True)
 
 
 # Only one index run per database at a time. Two runs over the same roots
@@ -1714,13 +1944,19 @@ def _cmd_index(args):
     # worker; and, with OCR on, a PDF or picture with next to no text that
     # was read without OCR.
     ocr_exts = sorted(IMAGE_EXTS | {".pdf"})
-    retry_sql = ("(status='error' AND COALESCE(error,'') NOT LIKE 'extractor %')"
+    # Only failures that can come right by themselves are retried: a file
+    # locked or unreadable at the time, a component not yet installed. A
+    # damaged or password-protected file fails the same way every time, so
+    # it waits until it changes - re-reading every one of them on every run
+    # made each refresh slower than it needed to be, all of it at the end.
+    transient = " OR ".join(["error LIKE ?"] * len(RETRY_ERRORS))
+    retry_sql = ("(status='error' AND (" + transient + "))"
                  " OR (? AND status IN ('ok','empty') AND chars<100"
                  " AND COALESCE(error,'')<>? AND ext IN ({}))"
                  .format(",".join("?" * len(ocr_exts))))
     for fid, path, size, mtime, status, retry in conn.execute(
             "SELECT id, path, size, mtime, status, " + retry_sql + " FROM files",
-            [int(OCR_ENABLED), OCR_MARK] + ocr_exts):
+            list(RETRY_ERRORS) + [int(OCR_ENABLED), OCR_MARK] + ocr_exts):
         known[path] = (fid, size, mtime, status, retry)
     print("  {:,} files already indexed".format(len(known)))
 
@@ -1745,20 +1981,41 @@ def _cmd_index(args):
 
     stats = {"done": 0, "seen": 0, "skipped": 0, "unchanged": 0, "listed": 0}
     start = time.time()
-    batch = []
     name_batch = []
     progress = getattr(args, "progress", False)
     last_emit = 0.0
+    last_line = start
 
     unlistable = []       # folders scandir refused: their rows are kept
     pool = ExtractPool(workers)
+    waiting = {}          # path -> (name, ext, size, mtime) while being read
+    writer = IndexWriter(args.db, stats)
+
+    def store(results):
+        if results:
+            writer.results(results, [waiting.pop(r[0]) for r in results])
+
+    def tick(phase):
+        nonlocal last_emit, last_line
+        now = time.time()
+        if progress and now - last_emit > 0.4:
+            last_emit = now
+            emit_progress(stats, start, phase, pool.outstanding())
+        if now - last_line > 15 and stats["done"]:
+            last_line = now
+            elapsed = now - start
+            print("  {:,} read | {:,} seen | {:,} waiting | {:,.0f} files/s"
+                  .format(stats["done"], stats["seen"], pool.outstanding(),
+                          stats["done"] / elapsed if elapsed else 0),
+                  flush=True)
+
     try:
         for path, name, ext, size, mtime, cloud, is_dir in walk(roots,
                                                                 unlistable):
             stats["seen"] += 1
-            if progress and time.time() - last_emit > 0.4:
-                last_emit = time.time()
-                emit_progress(stats, start)
+            if not stats["seen"] & 63:
+                store(pool.pump(0))
+                tick(1)
 
             wants_text = (not is_dir and can_extract(ext)
                           and (size <= MAX_FILE_BYTES or ext in AUDIO_EXTS)
@@ -1782,29 +2039,44 @@ def _cmd_index(args):
                     stats["skipped"] += 1
                 name_batch.append((path, name, ext, size, mtime, is_dir))
                 if len(name_batch) >= NAME_CHUNK:
-                    flush_names(conn, name_batch, stats)
+                    writer.names(name_batch)
                     name_batch = []
                 continue
 
-            batch.append((path, name, ext, size, mtime))
-            if len(batch) >= CHUNK:
-                flush(conn, pool, batch, stats)
-                batch = []
-                elapsed = time.time() - start
-                rate = stats["done"] / elapsed if elapsed else 0
-                print("  {:,} indexed | {:,} seen | {:,.0f} files/s".format(
-                    stats["done"], stats["seen"], rate), flush=True)
-                if progress:
-                    last_emit = time.time()
-                    emit_progress(stats, start)
-        if batch:
-            flush(conn, pool, batch, stats)
+            waiting[path] = (name, ext, size, mtime)
+            pool.add(path)
+            # The walk runs ahead of the readers by at most CHUNK files,
+            # which keeps memory flat however much there is to read.
+            while pool.outstanding() >= CHUNK:
+                store(pool.pump(0.4))
+                tick(1)
         if name_batch:
-            flush_names(conn, name_batch, stats)
+            writer.names(name_batch)
+            name_batch = []
+        # The walk is over: what is left is reading the files it queued.
+        # Progress keeps coming (with how many are left), so the app never
+        # looks frozen at the end of a run.
+        if pool.outstanding():
+            print("Reading the last {:,} file(s)...".format(
+                pool.outstanding()), flush=True)
+        while pool.outstanding():
+            store(pool.pump(0.4))
+            tick(2)
+        pool.close()
+        writer.finish()
         if progress:
-            emit_progress(stats, start)
+            emit_progress(stats, start, 3, 0)
+    except WorkersFailed as exc:
+        writer.finish()
+        sys.stderr.write("ERROR: {} - nothing more can be read this run. "
+                         "Everything indexed so far is kept.\n".format(exc))
+        conn.close()
+        return 2
     finally:
         pool.close()
+        if writer.thread.is_alive():
+            writer.q.put(None)          # an error above: store what we have
+            writer.thread.join()
 
     # Anything left in `known` was not seen during this run. Only prune rows
     # that live UNDER the roots actually walked - otherwise indexing one drive

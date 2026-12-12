@@ -105,6 +105,41 @@ def selftest():
         ok = False
         print("engine     : FAILED - {}".format(exc))
 
+    # A real index run over a scratch folder: proves the worker processes
+    # that read file contents start inside this build (they are separate
+    # processes, so a build that imports fine can still fail here).
+    try:
+        import contextlib
+        import io
+        import shutil
+        import sqlite3
+        import tempfile
+        import findex
+        tmp = tempfile.mkdtemp(prefix="findex-selftest-")
+        try:
+            with open(os.path.join(tmp, "probe.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("selftest marmalade probe")
+            db = os.path.join(tmp, "probe.db")
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = findex.main(["--db", db, "index",
+                                  os.path.join(tmp, ""), "--workers", "2"])
+            conn = sqlite3.connect(db)
+            hit = conn.execute("SELECT COUNT(*) FROM docs WHERE docs "
+                               "MATCH 'marmalade'").fetchone()[0]
+            conn.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if rc == 0 and hit == 1:
+            print("index run  : ok (worker processes read a test file)")
+        else:
+            ok = False
+            print("index run  : FAILED - exit {}, {} match(es)".format(rc, hit))
+    except Exception as exc:
+        ok = False
+        print("index run  : FAILED - {}".format(exc))
+
     for label, mod in (("watchdog (live updates)", "watchdog.observers"),
                        ("anthropic (optional AI)", "anthropic"),
                        ("Vision (macOS OCR)", "Vision"),

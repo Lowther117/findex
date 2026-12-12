@@ -146,7 +146,7 @@ class ToolTabs:
             tree.selection_set(iid)
         menu.tk_popup(event.x_root, event.y_root)
 
-    def _make_ctx(self, tree, mapping_attr, extra=None):
+    def _make_ctx(self, tree, mapping_attr, extra=None, delete=None):
         """Open / Show in folder / Copy path / Delete for a tool tree."""
         g = _g()
         m = tk.Menu(self.root, tearoff=0)
@@ -181,9 +181,11 @@ class ToolTabs:
             m.add_separator()
             for label, fn in extra:
                 m.add_command(label=label, command=fn)
+        if delete is None:
+            def delete():
+                self._tool_delete(tree, mapping_attr)
         m.add_separator()
-        m.add_command(label="Delete...",
-                      command=lambda: self._tool_delete(tree, mapping_attr))
+        m.add_command(label="Delete...", command=delete)
         tree.bind("<Button-3>", lambda e: self._tree_popup(tree, m, e))
         tree.bind("<Button-2>", lambda e: self._tree_popup(tree, m, e))
         if sys.platform == "darwin":
@@ -191,10 +193,8 @@ class ToolTabs:
                       lambda e: self._tree_popup(tree, m, e))
         tree.bind("<Double-1>", lambda e: open_())
         tree.bind("<Return>", lambda e: open_())
-        tree.bind("<Delete>", lambda e: (self._tool_delete(tree, mapping_attr),
-                                         "break")[1])
-        tree.bind("<BackSpace>", lambda e: (self._tool_delete(tree, mapping_attr),
-                                            "break")[1])
+        tree.bind("<Delete>", lambda e: (delete(), "break")[1])
+        tree.bind("<BackSpace>", lambda e: (delete(), "break")[1])
         tree.bind("<Control-a>", lambda e: (tree.selection_set(
             tree.get_children()), "break")[1])
         tree.bind("<Command-a>", lambda e: (tree.selection_set(
@@ -243,16 +243,22 @@ class ToolTabs:
     # Duplicates
     # ==================================================================
 
-    DUPE_MODES = (("name", "Same name and size  (instant)"),
-                  ("exact", "Identical contents  (hashes size-matches first)"),
-                  ("near", "Near-identical text  (fingerprints documents)"),
-                  ("images", "Similar images  (fingerprints pictures)"))
+    DUPE_MODES = (("exact", "Identical contents"),
+                  ("name", "Same name and size"),
+                  ("near", "Near-identical text"),
+                  ("images", "Similar images"))
+
+    KEEP_RULES = (("newest", "Newest"), ("oldest", "Oldest"),
+                  ("shortest", "Shortest path"), ("first", "First listed"))
 
     def _build_dupes_tab(self):
         t = self.tab_dupes
         self._dpaths = {}
+        self._dinfo = {}             # iid -> (size, mtime) of each file row
         self._dgroups = []
-        self.var_dmode = tk.StringVar(value="name")
+        self.var_dmode = tk.StringVar(value="exact")
+        self.var_dkeep = tk.StringVar(value="Newest")
+        self.var_dsel = tk.StringVar(value="")
         self.var_dunder = tk.StringVar(value="")
         self.var_dexts = tk.StringVar(value="")
         self.var_dnohash = tk.BooleanVar(value=False)
@@ -263,15 +269,16 @@ class ToolTabs:
         modes.pack(fill="x", padx=12, pady=(10, 4))
         inner = ttk.Frame(modes)
         inner.pack(fill="x", padx=8, pady=6)
-        tips = {"name": "The classic quick check: files sharing a name AND a "
+        tips = {"name": "The rough quick check: files sharing a name AND a "
                         "size. Instant, no files are read - but two "
                         "different files can share both, and a renamed copy "
-                        "is missed.",
-                "exact": "Proof: byte-for-byte identical files, whatever "
-                         "they are called or where they live. Only files "
-                         "whose size matches another file's are read at all, "
-                         "and only fingerprint matches are hashed in full. "
-                         "Re-runs read only what is new.",
+                        "is missed. Use Identical contents before deleting.",
+                "exact": "The safe one to delete from: byte-for-byte "
+                         "identical files, whatever they are called or "
+                         "where they live. Only files whose size matches "
+                         "another file's are read at all, and only "
+                         "fingerprint matches are hashed in full. Re-runs "
+                         "read only what is new, so they are quick.",
                 "near": "Documents whose extracted TEXT is nearly the same - "
                         "the draft and the final, the same report saved twice "
                         "under different names. Works on text findex already "
@@ -345,32 +352,45 @@ class ToolTabs:
              ("folder", "Folder", 420, "w", True)])
         holder.pack(fill="both", expand=True)
         self._make_ctx(self.dtree, "_dpaths", extra=[
-            ("Select all but the newest in every set", lambda: self._dupes_select("newest")),
-            ("Select all but the oldest in every set", lambda: self._dupes_select("oldest")),
-            ("Select all but the first in every set", lambda: self._dupes_select("first")),
-        ])
+            ("Select the extra copies", self._dupes_select),
+            ("Expand all sets", lambda: self._dupes_expand(True)),
+            ("Collapse all sets", lambda: self._dupes_expand(False)),
+        ], delete=self._dupes_delete)
+        self.dtree.bind("<<TreeviewSelect>>", lambda e: self._dupes_sel_note())
         self.tip(self.dtree, "Each set is one row you can expand; the copies "
-                             "sit underneath. Right-click: open, show, copy "
-                             "path, keep-one selections, Delete to the "
-                             "Recycle Bin.", popup=False)
+                             "sit underneath. Click to select, Ctrl/Shift-"
+                             "click for more. Right-click: open, show in "
+                             "folder, copy path, delete.", popup=False)
 
         foot = ttk.Frame(t)
         foot.pack(fill="x", padx=12, pady=(0, 8))
         ttk.Label(foot, textvariable=self.var_dstatus,
                   style="Dim.TLabel").pack(side="left", fill="x", expand=True)
-        b = ttk.Button(foot, text="Keep newest, select the rest",
-                       command=lambda: self._dupes_select("newest"))
+        b = ttk.Button(foot, text="Delete selected...", width=17,
+                       style="Accent.TButton", command=self._dupes_delete)
         b.pack(side="right")
-        self.tip(b, "In every set, select every copy except the most "
-                    "recently modified one - then press Delete (or right-"
-                    "click > Delete) to send the selection to the Recycle "
-                    "Bin. Nothing is deleted until you do.")
-        b = ttk.Button(foot, text="Expand all",
-                       command=lambda: self._dupes_expand(True))
-        b.pack(side="right", padx=(0, 6))
-        b = ttk.Button(foot, text="Collapse all",
-                       command=lambda: self._dupes_expand(False))
-        b.pack(side="right", padx=(0, 6))
+        self.tip(b, "Send the selected copies to the {} - recoverable "
+                    "from there. You are told how many files and how much "
+                    "space first, and a set is never emptied without "
+                    "asking.".format("Recycle Bin" if os.name == "nt"
+                                     else "Bin"))
+        ttk.Label(foot, textvariable=self.var_dsel).pack(side="right",
+                                                         padx=(0, 10))
+        b = ttk.Button(foot, text="Select the extra copies",
+                       command=self._dupes_select)
+        b.pack(side="right", padx=(0, 10))
+        self.tip(b, "In every set, select every copy except the one to "
+                    "keep (chosen on the left). Nothing is deleted until "
+                    "you press Delete selected.")
+        keep = ttk.Combobox(foot, textvariable=self.var_dkeep, width=13,
+                            state="readonly",
+                            values=[label for _k, label in self.KEEP_RULES])
+        keep.pack(side="right", padx=(0, 6))
+        self.tip(keep, "Which copy each set keeps: the most recently "
+                       "modified, the oldest, the one with the shortest "
+                       "path (usually the tidiest folder), or the first "
+                       "in the list.")
+        ttk.Label(foot, text="Keep:").pack(side="right", padx=(0, 4))
 
     def _refresh_dtypes(self):
         self._refresh_types()
@@ -486,7 +506,9 @@ class ToolTabs:
     def _dupes_show(self, groups, summary, mode, distance=None):
         self.dtree.delete(*self.dtree.get_children())
         self._dpaths = {}
+        self._dinfo = {}
         self._dgroups = groups
+        self.var_dsel.set("")
         human = findex.human
         fmt_time = _g().fmt_time
         shown = 0
@@ -513,6 +535,7 @@ class ToolTabs:
                     values=(human(s or 0), fmt_time(m) if m else "",
                             os.path.dirname(path)))
                 self._dpaths[iid] = path
+                self._dinfo[iid] = (s or 0, m or 0)
                 shown += 1
         n_groups, n_files, wasted = summary
         if mode == "near":
@@ -532,7 +555,8 @@ class ToolTabs:
                    (" (matched by name + size)" if mode == "name" else
                     " among hashed files"))
         if len(groups) > 3000:
-            msg += "  (showing the first 3,000 sets)"
+            msg += ("  - showing the biggest 3,000 sets; deal with these "
+                    "and press Find again for the rest")
         self.var_dstatus.set(msg)
         self.var_status.set(msg)
 
@@ -540,29 +564,126 @@ class ToolTabs:
         for iid in self.dtree.get_children(""):
             self.dtree.item(iid, open=open_)
 
-    def _dupes_select(self, keep):
-        """Select every copy but one per set: the newest, oldest or first."""
+    def _keeper(self, kids, rule):
+        """The copy a set keeps under `rule`, from what the index recorded
+        (no disk access, so it is instant however many sets there are)."""
+        if rule == "first":
+            return kids[0]
+        if rule == "shortest":
+            return min(kids, key=lambda i: (len(self._dpaths.get(i, "")),
+                                            self._dpaths.get(i, "")))
+        newest = rule == "newest"
+        return sorted(kids, key=lambda i: self._dinfo.get(i, (0, 0))[1],
+                      reverse=newest)[0]
+
+    def _keep_rule(self):
+        label = self.var_dkeep.get()
+        for key, text in self.KEEP_RULES:
+            if text == label:
+                return key
+        return "newest"
+
+    def _dupes_select(self, rule=None):
+        """Select every copy but one per set."""
+        rule = rule or self._keep_rule()
         sel = []
         for parent in self.dtree.get_children(""):
             kids = list(self.dtree.get_children(parent))
             if len(kids) < 2:
                 continue
-            if keep == "first":
-                spare = kids[1:]
-            else:
-                def mt(iid):
-                    p = self._dpaths.get(iid)
-                    try:
-                        return os.path.getmtime(findex.lp(p))
-                    except OSError:
-                        return 0
-                ranked = sorted(kids, key=mt, reverse=(keep == "newest"))
-                spare = ranked[1:]
-            sel += spare
-            self.dtree.item(parent, open=True)
+            keep = self._keeper(kids, rule)
+            sel += [k for k in kids if k != keep]
         self.dtree.selection_set(sel)
         if sel:
             self.dtree.see(sel[0])
-        self.var_status.set("{:,} file(s) selected - Delete sends them to "
-                            "the {}".format(len(sel), "Recycle Bin"
-                                            if os.name == "nt" else "Bin"))
+        self._dupes_sel_note()
+
+    def _dupes_sel_note(self):
+        files = [i for i in self.dtree.selection() if i in self._dpaths]
+        if not files:
+            self.var_dsel.set("")
+            return
+        size = sum(self._dinfo.get(i, (0, 0))[0] for i in files)
+        self.var_dsel.set("{:,} selected ({})".format(
+            len(files), findex.human(size)))
+
+    def _dupes_delete(self):
+        """Selected copies to the Recycle Bin / Bin, never permanently, with
+        the count and size up front and a guard against emptying a set."""
+        g = _g()
+        tree = self.dtree
+        chosen = set(i for i in tree.selection() if i in self._dpaths)
+        if not chosen:
+            self.var_dstatus.set("Select the copies to delete first - "
+                                 "'Select the extra copies' does it for "
+                                 "every set")
+            return
+        bin_name = "Recycle Bin" if os.name == "nt" else "Bin"
+        whole = [p for p in tree.get_children("")
+                 if tree.get_children(p)
+                 and all(k in chosen for k in tree.get_children(p))]
+        if whole:
+            ans = messagebox.askyesnocancel(
+                "Every copy selected",
+                "In {:,} set(s) every copy is selected, so nothing of "
+                "those would be left outside the {}.\n\nKeep one copy in "
+                "each of them ({})?\n\nYes = keep one, No = delete them "
+                "all anyway.".format(len(whole), bin_name,
+                                     self.var_dkeep.get().lower()))
+            if ans is None:
+                return
+            if ans:
+                rule = self._keep_rule()
+                for p in whole:
+                    chosen.discard(self._keeper(list(tree.get_children(p)),
+                                                rule))
+        iids = [i for i in chosen
+                if os.path.exists(findex.lp(self._dpaths[i]))]
+        if not iids:
+            return
+        size = sum(self._dinfo.get(i, (0, 0))[0] for i in iids)
+        names = "\n".join("    " + os.path.basename(self._dpaths[i])
+                          for i in iids[:6])
+        if len(iids) > 6:
+            names += "\n    ...and {:,} more".format(len(iids) - 6)
+        if not messagebox.askyesno(
+                "Delete {:,} file(s)?".format(len(iids)),
+                "Move {:,} file(s), {}, to the {} (recoverable from "
+                "there):\n\n{}".format(len(iids), findex.human(size),
+                                        bin_name, names)):
+            return
+        self.var_dstatus.set("Deleting {:,} file(s)...".format(len(iids)))
+        self.root.update_idletasks()
+        paths = [self._dpaths[i] for i in iids]
+        done, failed = g._trash_many(paths)
+        failed_set = set(failed)
+        self._db_forget([p for p in paths if p not in failed_set])
+        for p in failed[:5]:
+            self.log_line("could not delete: " + p)
+        freed = 0
+        for i in iids:
+            if self._dpaths[i] in failed_set:
+                continue
+            freed += self._dinfo.get(i, (0, 0))[0]
+            tree.delete(i)
+            self._dpaths.pop(i, None)
+            self._dinfo.pop(i, None)
+        # a set down to one file is no longer a duplicate
+        sets = 0
+        for p in list(tree.get_children("")):
+            kids = tree.get_children(p)
+            if len(kids) < 2:
+                for k in kids:
+                    self._dpaths.pop(k, None)
+                    self._dinfo.pop(k, None)
+                tree.delete(p)
+            else:
+                sets += 1
+        msg = "Sent {:,} file(s), {}, to the {}{}. {:,} set(s) left.".format(
+            done, findex.human(freed), bin_name,
+            " - {:,} failed (see Output)".format(len(failed))
+            if failed else "", sets)
+        self.var_dstatus.set(msg)
+        self.var_status.set(msg)
+        self._dupes_sel_note()
+        self.refresh_results()

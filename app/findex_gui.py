@@ -690,6 +690,24 @@ def parse_progress(line):
     return out
 
 
+def index_percent(p, est):
+    """How far an index run has got, from its @P line, or None when there
+    is nothing to measure against yet. Finding a file counts 1, reading
+    one counts 20 (the walk is cheap, reading is not), so the bar keeps
+    moving while the last files are read instead of sitting at 99%.
+    est: how many entries the index held before the run."""
+    seen = p.get("seen", 0)
+    read, todo = p.get("text", 0), p.get("todo", 0)
+    if p.get("phase", 1) >= 2:
+        est = seen                     # the walk is over: its total is known
+    elif est <= 0:
+        return None                    # first run: no idea how big
+    total = max(est, seen) + 20 * (read + todo)
+    if total <= 0:
+        return None
+    return min(99.0, 100.0 * (seen + 20 * read) / total)
+
+
 def fmt_time(mtime):
     try:
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
@@ -1181,6 +1199,7 @@ class FindexApp(findex_tabs.ToolTabs):
         self._spins = []                 # classic tk Spinboxes (Tk 8.5 fallback)
         self._clip = {"paths": [], "move": False}
         self._progress_est = 0
+        self._progress_pct = 0.0
 
         root.title("findex")
         root.geometry(self.cfg.get("geometry") or DEFAULTS["geometry"])
@@ -2563,6 +2582,7 @@ class FindexApp(findex_tabs.ToolTabs):
             self.log_line("-- tesseract not installed: OCR will be skipped "
                           "this run --")
         self._progress_est = 0
+        self._progress_pct = 0.0
         try:                # last known file count = a solid progress estimate
             conn = findex.open_db_ro(self.var_db.get())
             self._progress_est = conn.execute(
@@ -3013,18 +3033,29 @@ class FindexApp(findex_tabs.ToolTabs):
                     if self.proc_kind in findex_tabs.TOOL_KINDS:
                         self._tool_progress(p)
                         continue
+                    pct = index_percent(p, self._progress_est)
                     pct_txt = ""
-                    est = self._progress_est
-                    if est > 0:
-                        pct = min(99.0, 100.0 * p.get("seen", 0) / est)
+                    if pct is not None:
+                        # never backwards: files found late add work
+                        pct = max(pct, self._progress_pct)
+                        self._progress_pct = pct
                         self._progress_set(pct)
                         pct_txt = "{:.0f}%  |  ".format(pct)
+                    phase, todo = p.get("phase", 1), p.get("todo", 0)
+                    if phase >= 3:
+                        self.var_status.set("Indexing... tidying up")
+                    elif phase == 2:
+                        self.var_status.set(
+                            "Indexing... reading the last {:,} file(s)"
+                            .format(todo))
                     self.var_counts.set(
                         pct_txt +
                         "{:,} seen | {:,} unchanged | {:,} updated | "
-                        "{:,} with text | {:,} errors | {:.0f}s".format(
+                        "{}{:,} with text | {:,} errors | {:.0f}s".format(
                             p.get("seen", 0), p.get("unchanged", 0),
-                            p.get("done", 0), p.get("ok", 0),
+                            p.get("done", 0),
+                            "{:,} to read | ".format(todo) if todo else "",
+                            p.get("ok", 0),
                             p.get("error", 0), p.get("elapsed", 0)))
                 elif kind == "done":
                     self._finish(msg[1])
@@ -3259,8 +3290,14 @@ class FindexApp(findex_tabs.ToolTabs):
         return values
 
     def _refresh_types(self):
-        """Rebuild the Type dropdown from the live index. Runs every time the
-        dropdown opens, so the list can never be stale or empty."""
+        """Fill the Type dropdown as it opens. The list counted on the last
+        stats refresh (after every index run and live update) is used at
+        once, and a fresh count starts behind it; only when there is no
+        list yet is the index counted here - on a big index that takes a
+        noticeable moment, which used to happen on every click."""
+        if self.type_box["values"]:
+            self.refresh_stats()
+            return
         try:
             conn = findex.open_db_ro(self.var_db.get())
             kinds = conn.execute(
@@ -3279,30 +3316,44 @@ class FindexApp(findex_tabs.ToolTabs):
             pass    # keep whatever the box already lists
 
     def refresh_stats(self):
+        """Update the index summary line and the Type list. The counting
+        runs on a thread - on a big index it is a few full-table scans, and
+        it runs after every index run and every few seconds of live
+        updates, so on the Tk thread it froze the window each time."""
+        if getattr(self, "_stats_busy", False):
+            self._stats_again = True
+            return
+        self._stats_busy, self._stats_again = True, False
         db = self.var_db.get()
+        threading.Thread(target=self._stats_work, args=(db,),
+                         daemon=True).start()
+
+    def _stats_work(self, db):
         try:
             try:
                 conn = findex.open_db_ro(db)
             except sqlite3.Error:
                 conn = findex.open_db(db)   # index file not created yet
-            total, chars = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(chars),0) FROM files").fetchone()
-            errs = conn.execute(
-                "SELECT COUNT(*) FROM files WHERE status='error'").fetchone()[0]
-            dirs = 0
             try:
-                dirs = conn.execute("SELECT COUNT(*) FROM files "
-                                    "WHERE is_dir=1").fetchone()[0]
-            except sqlite3.OperationalError:
-                pass    # index from an older findex - healed on next open
-            last = findex.get_meta(conn, "last_index")
-            summary = findex.get_meta(conn, "last_summary")
-            kinds = conn.execute(
-                "SELECT ext, COUNT(*) FROM files "
-                "WHERE ext IS NOT NULL AND ext != '' "
-                "GROUP BY ext ORDER BY COUNT(*) DESC LIMIT 500").fetchall()
-            conn.close()
-            self.type_box["values"] = self._build_type_values(kinds, dirs)
+                total, chars = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(chars),0) FROM files"
+                ).fetchone()
+                errs = conn.execute("SELECT COUNT(*) FROM files "
+                                    "WHERE status='error'").fetchone()[0]
+                dirs = 0
+                try:
+                    dirs = conn.execute("SELECT COUNT(*) FROM files "
+                                        "WHERE is_dir=1").fetchone()[0]
+                except sqlite3.OperationalError:
+                    pass    # index from an older findex - healed on next open
+                last = findex.get_meta(conn, "last_index")
+                summary = findex.get_meta(conn, "last_summary")
+                kinds = conn.execute(
+                    "SELECT ext, COUNT(*) FROM files "
+                    "WHERE ext IS NOT NULL AND ext != '' "
+                    "GROUP BY ext ORDER BY COUNT(*) DESC LIMIT 500").fetchall()
+            finally:
+                conn.close()
             size = os.path.getsize(db) if os.path.exists(db) else 0
             text = ("{:,} files{} indexed   |   {} of text   |   database {}  "
                     " |   {:,} errors".format(
@@ -3318,9 +3369,18 @@ class FindexApp(findex_tabs.ToolTabs):
                         text += "   ({})".format(summary)
                 except (ValueError, OSError):
                     pass
-            self.var_stats.set(text)
+            self.msgs.put(("call", self._stats_ready, (text, kinds, dirs)))
         except Exception as exc:                               # noqa: BLE001
-            self.var_stats.set("Index not readable: {}".format(exc))
+            self.msgs.put(("call", self._stats_ready,
+                           ("Index not readable: {}".format(exc), None, 0)))
+
+    def _stats_ready(self, text, kinds, dirs):
+        self._stats_busy = False
+        if kinds is not None:
+            self.type_box["values"] = self._build_type_values(kinds, dirs)
+        self.var_stats.set(text)
+        if self._stats_again:
+            self.refresh_stats()
 
     def choose_db(self):
         path = filedialog.asksaveasfilename(

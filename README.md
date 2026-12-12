@@ -132,10 +132,11 @@ between runs. Indexing again only touches files that are **new, or whose size
 or timestamp changed**; everything else is counted as *unchanged* and skipped,
 so a repeat run over an unchanged drive takes seconds rather than hours.
 Deleted files are dropped from the index as they are noticed. Two things are
-read again even when unchanged: a file that could not be read last time (a
-lock, a missing component) - though one that crashed or hung the reader is
-recorded as an error and left alone until it changes - and, with OCR on, a
-near-textless PDF or picture read without OCR. A folder that cannot be listed
+read again even when unchanged: a file that could not be read last time for
+a reason that can pass (locked or in use, permission refused, a component
+not yet installed) - a damaged or password-protected file, or one that
+crashed or hung the reader, is recorded as an error and left alone until it
+changes - and, with OCR on, a near-textless PDF or picture read without OCR. A folder that cannot be listed
 on this run (permissions, a share dropping out) keeps everything indexed
 under it; it is not treated as deleted.
 
@@ -251,7 +252,15 @@ or Light, Ctrl+D cycles them, and the choice is remembered in `findex_gui.json`.
   **Start indexing**. The list is saved in the index database itself, so it
   is there next time and goes wherever the database goes. Progress updates
   live and **Stop** always works — indexing runs as a separate process, so
-  the window never freezes.
+  the window never freezes. Reading file contents runs alongside finding
+  files, and the bar counts both, so it keeps moving to the end: when the
+  walk is over the status says how many files are left to read.
+- One file can never hold up a run. Each file gets a time limit (2 minutes;
+  with OCR on, 4 minutes of OCR plus one slow page); a reader that goes
+  past it - a damaged file that sends a library into a loop - is stopped
+  and replaced, that file is recorded as an error and left alone until it
+  changes, and the other readers carry on meanwhile. The Output pane names
+  the file.
 - *Re-extract everything* forces a full rebuild; normally findex only touches
   files whose size or timestamp changed, which is why repeat runs are quick.
 - *OCR scanned PDFs and images* makes the words in scans and pictures
@@ -285,14 +294,15 @@ or Light, Ctrl+D cycles them, and the choice is remembered in `findex_gui.json`.
 
 **Duplicates tab** - four answers to "is this a copy of that?"
 
-- **Same name and size** is the instant classic; no files are read. A
+- **Identical contents** (the default, and the one to delete from) is
+  proof: byte-for-byte equal files, whatever they are called or where they
+  live. Only files whose size matches another file's are read at all, and
+  only fingerprint matches (first 16 KB) are hashed in full, so on a real
+  tree it reads a fraction of the data. Hashes are stored in the index and
+  dropped the moment a file changes, so a re-run only reads what is new.
+  Progress in the status bar; Stop cancels.
+- **Same name and size** is the instant rough check; no files are read. A
   renamed copy is missed and two different files can share both.
-- **Identical contents** is proof: byte-for-byte equal files, whatever they
-  are called or where they live. Only files whose size matches another
-  file's are read at all, and only fingerprint matches (first 16 KB) are
-  hashed in full, so on a real tree it reads a fraction of the data. Hashes
-  are stored in the index and dropped the moment a file changes, so a
-  re-run only reads what is new. Progress in the status bar; Stop cancels.
 - **Near-identical text** finds documents whose extracted text is nearly
   the same - the draft and the final, the same report saved twice under
   different names. It works on text findex already extracted (nothing is
@@ -312,11 +322,17 @@ or Light, Ctrl+D cycles them, and the choice is remembered in `findex_gui.json`.
   copies are not found (the fingerprint describes the whole frame).
   Formats: png, jpg, tiff, bmp, gif; webp and heic/heif only where PyMuPDF
   or Pillow can decode them (PyMuPDF alone cannot).
-- Results are sets you can expand, with the copies underneath. **Keep
-  newest, select the rest** (also oldest / first, on the right-click menu)
-  selects every copy but one in each set - then Delete sends the selection
-  to the Recycle Bin. Nothing is deleted until you do that. **Use stored
-  hashes only** skips reading files and lists what earlier runs proved.
+- Results are sets you can expand, with the copies underneath. Deleting
+  the spare copies is three clicks: pick which copy each set keeps
+  (**Keep:** newest, oldest, shortest path or first listed), press
+  **Select the extra copies**, then **Delete selected...**. The count and
+  total size of the selection show beside the buttons, the confirmation
+  says how many files and how much space, and everything goes to the
+  Recycle Bin / Bin in one operation - nothing is deleted permanently. If
+  every copy in a set is selected you are asked before that set is
+  emptied. Sets left with one file drop out of the list. You can also
+  select by hand (Ctrl/Shift-click) and press Delete. **Use stored hashes
+  only** skips reading files and lists what earlier runs proved.
 
 **Status strip** (along the bottom, on all tabs)
 
