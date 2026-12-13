@@ -372,7 +372,14 @@ each point comes from, and can be copied or saved as a text file.
   console.anthropic.com; there is no free tier, so it costs a little per use),
   or to a model running on this computer through
   [Ollama](https://ollama.com), in which case nothing leaves the machine and
-  it costs nothing.
+  it costs nothing. Ollama uses the graphics processor where there is one
+  and the processor where there is not. Leave the model name empty and the
+  pulled model that suits this computer's memory is used (the settings
+  window suggests one to pull: `gemma3:4b` on 8 GB). Ollama's own default
+  reads only a few thousand tokens and quietly drops the rest, so each
+  request asks for as much as the text needs, up to 8,192 tokens on an
+  8 GB computer (16,384 under 24 GB, 32,768 above); the Ask window says
+  what did not fit.
 - **The key** is kept in `findex-ai.json` beside `findex_gui.json`, readable
   only by you, and is never part of the app or this repository. Switching the
   AI off keeps the key but removes the button and menu entries.
