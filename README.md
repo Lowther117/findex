@@ -375,7 +375,7 @@ each point comes from, and can be copied or saved as a text file.
   it costs nothing. Ollama uses the graphics processor where there is one
   and the processor where there is not. Leave the model name empty and the
   pulled model that suits this computer's memory is used (the settings
-  window suggests one to pull: `gemma3:4b` on 8 GB). Ollama's own default
+  window has a button, *Set up the local model for me…*, that installs and starts Ollama and downloads one after asking: `gemma3:4b` on 8 GB). Ollama's own default
   reads only a few thousand tokens and quietly drops the rest, so each
   request asks for as much as the text needs, up to 8,192 tokens on an
   8 GB computer (16,384 under 24 GB, 32,768 above); the Ask window says
