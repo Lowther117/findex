@@ -30,6 +30,7 @@ and no machine-specific path is ever stored.
 | `findex_gui.py` | the app | the app | The Tkinter window. The launchers run it; `python findex_gui.py` works too. |
 | `findex_app.py` | build only | build only | Entry point compiled into the standalone exe/app. Not run directly. |
 | `theme.py` | the app | the app | The shared house palettes (Phosphor glass, Phosphor purple, Dark, Light) and ttk styling the window uses. Not run directly. |
+| `scrolling.py` | the app | the app | Two-finger trackpad and mouse-wheel scrolling for whatever is under the pointer (shared with my other apps). Not run directly. |
 | `findex_tabs.py` | the app | the app | The Duplicates tab. Part of the app; not run directly. |
 | `aiassist.py` | the app | the app | The optional AI: settings, the request and the Ask window (same file as Verbatim and Mailex). Not run directly. |
 | `findex_hash.py` | engine | engine | Content fingerprints and type detection: `findex hash`, `findex dupes --exact / --near / --images`. |
@@ -57,6 +58,7 @@ Findex/
   findex_tabs.py      the Duplicates tab
   aiassist.py         the optional AI (off unless switched on)
   theme.py            phosphor/dark/light palettes + styling for the app
+  scrolling.py        two-finger trackpad and mouse-wheel scrolling for the app
   findex_app.py       entry point for the optional standalone build
   findex.bat          CLI launcher (Windows)
   findex-gui.bat      GUI launcher (Windows) - double-click this

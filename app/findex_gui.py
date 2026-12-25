@@ -51,6 +51,7 @@ sys.modules.setdefault("findex_gui", sys.modules[__name__])
 
 import findex  # noqa: E402
 import findex_volumes  # noqa: E402  - follows a drive whose letter changed
+import scrolling
 import theme   # noqa: E402  - the shared house palettes (phosphor/dark/light) + ttk styling
 import aiassist  # noqa: E402  - the optional AI: off, and invisible, unless switched on
 import findex_tabs  # noqa: E402  - the Duplicates tab
@@ -1173,6 +1174,7 @@ class FindexApp(findex_tabs.ToolTabs):
 
     def __init__(self, root, settings):
         self.root = root
+        scrolling.install(root)     # two fingers / wheel scroll whatever is under the pointer
         self.cfg = settings
         self.msgs = queue.Queue()
         self.rows = []
